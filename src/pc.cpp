@@ -1,9 +1,11 @@
+#include "wire.hpp"
 #include "pc.hpp"
 
 #include <algorithm>
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <utility>
 
 namespace rocm_ldms
 {
@@ -12,6 +14,44 @@ namespace
 
 const size_t kBufferSize = 8 * 1024 * 1024;  // 8 MB ROCprofiler delivery buffer
 const size_t kWatermark = 4 * 1024 * 1024;   // Threshold for delivery
+
+const char* method_name(ToolConfig::Pc::Method method)
+{
+    return method == ToolConfig::Pc::Method::HostTrap ? "host_trap" : "stochastic";
+}
+
+// Both SDK record types contain these fields; stochastic adds a snapshot.
+template <typename Sample>
+PcRecord common_pc_record(uint64_t agent_id, const Sample& sample,
+                          ToolConfig::Pc::Method method)
+{
+    PcRecord record{};
+    record.sampling_method = method;
+    record.agent_id = agent_id;
+    record.timestamp = sample.timestamp;
+    record.dispatch_id = sample.dispatch_id;
+    record.correlation_internal = sample.correlation_id.internal;
+    record.correlation_external = sample.correlation_id.external.value;
+    record.code_object_id = sample.pc.code_object_id;
+    record.code_object_offset = sample.pc.code_object_offset;
+    record.exec_mask = sample.exec_mask;
+    record.workgroup_x = sample.workgroup_id.x;
+    record.workgroup_y = sample.workgroup_id.y;
+    record.workgroup_z = sample.workgroup_id.z;
+    record.wave_in_group = sample.wave_in_group;
+    record.chiplet = sample.hw_id.chiplet;
+    record.shader_engine = sample.hw_id.shader_engine_id;
+    record.shader_array = sample.hw_id.shader_array_id;
+    record.cu_or_wgp_id = sample.hw_id.cu_or_wgp_id;
+    record.simd_id = sample.hw_id.simd_id;
+    record.wave_slot = sample.hw_id.wave_id;
+    record.pipe_id = sample.hw_id.pipe_id;
+    record.hardware_workgroup_slot = sample.hw_id.workgroup_id;
+    record.vm_id = sample.hw_id.vm_id;
+    record.queue_id = sample.hw_id.queue_id;
+    record.ace_id = sample.hw_id.microengine_id;
+    return record;
+}
 
 // Check the status of ROCprofiler calls with this function to reduce
 // repeated status checks throughout the code.
@@ -61,96 +101,6 @@ size_t nearest_supported_power_of_two(
     return std::clamp(power, minimum, maximum);
 }
 
-// Escape string values before placing them inside the JSON LDMS message.
-std::string json_escape(const std::string& value)
-{
-    std::string out;
-
-    for(char ch : value)
-    {
-        if(ch == '"')
-            out += "\\\"";
-        else if(ch == '\\')
-            out += "\\\\";
-        else if(ch == '\n')
-            out += "\\n";
-        else if(ch == '\r')
-            out += "\\r";
-        else if(ch == '\t')
-            out += "\\t";
-        else
-            out += ch;
-    }
-
-    return out;
-}
-
-// Serialize one internal PcRecord into the JSON records array.
-void write_pc_record(
-    std::ostringstream& out,
-    const PcRecord& r)
-{
-    out << '{'
-        // OVIS JSON integers are signed 64-bit. Keep all unsigned values as
-        // decimal strings so values above INT64_MAX survive transport exactly.
-        << "\"agent_id\":\"" << r.agent_id << "\"," 
-        << "\"timestamp\":\"" << r.timestamp << "\"," 
-        << "\"dispatch_id\":\"" << r.dispatch_id << "\"," 
-        << "\"correlation_internal\":\"" << r.correlation_internal << "\"," 
-        << "\"correlation_external\":\"" << r.correlation_external << "\"," 
-        << "\"code_object_id\":\"" << r.code_object_id << "\"," 
-        << "\"code_object_offset\":\"" << r.code_object_offset << "\"," 
-        << "\"exec_mask\":\"" << r.exec_mask << "\"," 
-        << "\"workgroup_x\":\"" << r.workgroup_x << "\"," 
-        << "\"workgroup_y\":\"" << r.workgroup_y << "\"," 
-        << "\"workgroup_z\":\"" << r.workgroup_z << "\"," 
-        << "\"wave_in_group\":\"" << r.wave_in_group << "\"," 
-        << "\"wave_count\":\"" << r.wave_count << "\"," 
-        << "\"wave_issued\":\"" << r.wave_issued << "\"," 
-        << "\"instruction_type\":" << r.instruction_type << ','
-        << "\"reason_not_issued\":" << r.reason_not_issued << ','
-        << "\"issue_valu\":" << r.issue_valu << ','
-        << "\"issue_matrix\":" << r.issue_matrix << ','
-        << "\"issue_lds\":" << r.issue_lds << ','
-        << "\"issue_lds_direct\":" << r.issue_lds_direct << ','
-        << "\"issue_scalar\":" << r.issue_scalar << ','
-        << "\"issue_vmem_tex\":" << r.issue_vmem_tex << ','
-        << "\"issue_flat\":" << r.issue_flat << ','
-        << "\"issue_exp\":" << r.issue_exp << ','
-        << "\"issue_misc\":" << r.issue_misc << ','
-        << "\"issue_brmsg\":" << r.issue_brmsg << ','
-        << "\"stall_valu\":" << r.stall_valu << ','
-        << "\"stall_matrix\":" << r.stall_matrix << ','
-        << "\"stall_lds\":" << r.stall_lds << ','
-        << "\"stall_lds_direct\":" << r.stall_lds_direct << ','
-        << "\"stall_scalar\":" << r.stall_scalar << ','
-        << "\"stall_vmem_tex\":" << r.stall_vmem_tex << ','
-        << "\"stall_flat\":" << r.stall_flat << ','
-        << "\"stall_exp\":" << r.stall_exp << ','
-        << "\"stall_misc\":" << r.stall_misc << ','
-        << "\"stall_brmsg\":" << r.stall_brmsg << ','
-        << "\"dual_issue_valu\":" << r.dual_issue_valu << ','
-        << "\"chiplet\":" << r.chiplet << ','
-        << "\"shader_engine\":" << r.shader_engine << ','
-        << "\"shader_array\":" << r.shader_array << ','
-        << "\"cu_or_wgp_id\":" << r.cu_or_wgp_id << ','
-        << "\"simd_id\":" << r.simd_id << ','
-        << "\"wave_slot\":" << r.wave_slot << ','
-        << "\"pipe_id\":" << r.pipe_id << ','
-        << "\"hardware_workgroup_slot\":" << r.hardware_workgroup_slot << ','
-        << "\"vm_id\":" << r.vm_id << ','
-        << "\"queue_id\":" << r.queue_id << ','
-        << "\"ace_id\":" << r.ace_id << ','
-        << "\"has_memory_counter\":\"" << r.has_memory_counter << "\"," 
-        << "\"memory_load_count\":" << r.memory_load_count << ','
-        << "\"memory_store_count\":" << r.memory_store_count << ','
-        << "\"memory_bvh_count\":" << r.memory_bvh_count << ','
-        << "\"memory_sample_count\":" << r.memory_sample_count << ','
-        << "\"memory_ds_count\":" << r.memory_ds_count << ','
-        << "\"memory_km_count\":" << r.memory_km_count
-        << '}';
-}
-
 }  // namespace
 
 
@@ -193,10 +143,13 @@ bool PcSampler::query_configurations(
 
     if(status != ROCPROFILER_STATUS_SUCCESS)
     {
+        // Preserve the SDK's reason instead of reporting every query failure
+        // as unsupported hardware (runtime/driver failures use this path too).
         std::cerr
             << "rocprof_ldms: PC sampling unavailable for GPU '"
             << agent.name
-            << "'\n";
+            << "': rocprofiler_query_pc_sampling_agent_configurations returned "
+            << "ROCProfiler status " << status << '\n';
 
         return false;
     }
@@ -256,10 +209,16 @@ rocprofiler_status_t PcSampler::collect_gpu_agents(
                 : "unknown";
 
         // Only store GPU agents for which PC sampling is available.
-        if(self->query_configurations(*agent))
+        if(self->query_configurations(*agent) && self->sampling_configuration(*agent))
         {
             self->agents_.emplace_back(
                 std::move(agent));
+        }
+        else
+        {
+            std::cerr << "rocprof_ldms: skipping GPU '" << agent->name
+                      << "': requested " << method_name(self->method_)
+                      << " PC-sampling method/unit is unavailable\n";
         }
     }
 
@@ -267,24 +226,26 @@ rocprofiler_status_t PcSampler::collect_gpu_agents(
 }
 
 
-// Find the stochastic/cycles PC-sampling configuration that this
-// sampler uses on supported GPUs.
+// Query results, rather than a GPU model name, determine support.
 const rocprofiler_pc_sampling_configuration_t*
-PcSampler::stochastic_cycles_configuration(
+PcSampler::sampling_configuration(
     const AgentState& agent) const
 {
     const auto itr =
         std::find_if(
             agent.configurations.begin(),
             agent.configurations.end(),
-            [](const rocprofiler_pc_sampling_configuration_t& configuration)
+            [this](const rocprofiler_pc_sampling_configuration_t& configuration)
             {
+                const bool host_trap = method_ == ToolConfig::Pc::Method::HostTrap;
                 return
                     configuration.method ==
-                        ROCPROFILER_PC_SAMPLING_METHOD_STOCHASTIC
+                        (host_trap ? ROCPROFILER_PC_SAMPLING_METHOD_HOST_TRAP :
+                                     ROCPROFILER_PC_SAMPLING_METHOD_STOCHASTIC)
                     &&
                     configuration.unit ==
-                        ROCPROFILER_PC_SAMPLING_UNIT_CYCLES;
+                        (host_trap ? ROCPROFILER_PC_SAMPLING_UNIT_TIME :
+                                     ROCPROFILER_PC_SAMPLING_UNIT_CYCLES);
             });
 
     return
@@ -294,7 +255,7 @@ PcSampler::stochastic_cycles_configuration(
 }
 
 
-// Configure stochastic/cycles PC sampling for one GPU agent.
+// Configure the requested method with the interval supported by this GPU.
 bool PcSampler::configure_agent(
     AgentState& agent)
 {
@@ -304,24 +265,30 @@ bool PcSampler::configure_agent(
         return false;
 
     const auto* configuration =
-        stochastic_cycles_configuration(agent);
+        sampling_configuration(agent);
 
     if(configuration == nullptr)
     {
         std::cerr
             << "rocprof_ldms: GPU '"
             << agent.name
-            << "' has no stochastic/cycles "
-               "PC-sampling configuration\n";
+            << "' has no " << method_name(method_)
+            << " PC-sampling configuration with the requested unit\n";
 
         return false;
     }
 
+    if(configuration->min_interval == 0 ||
+       configuration->min_interval > configuration->max_interval)
+    {
+        std::cerr << "rocprof_ldms: invalid PC-sampling interval bounds\n";
+        return false;
+    }
     // Keep the configured interval within the bounds reported
     // by ROCprofiler for this GPU.
     size_t interval =
         std::clamp(
-            interval_cycles_,
+            interval_,
             configuration->min_interval,
             configuration->max_interval);
 
@@ -337,14 +304,14 @@ bool PcSampler::configure_agent(
                 configuration->max_interval);
     }
 
-    // Associate stochastic PC sampling on this GPU with this context
+    // Associate the selected sampling method on this GPU with this context
     // and this GPU's ROCprofiler buffer.
     const auto status =
         rocprofiler_configure_pc_sampling_service(
             context_,
             agent.id,
-            ROCPROFILER_PC_SAMPLING_METHOD_STOCHASTIC,
-            ROCPROFILER_PC_SAMPLING_UNIT_CYCLES,
+            configuration->method,
+            configuration->unit,
             interval,
             agent.buffer,
             0);
@@ -357,11 +324,12 @@ bool PcSampler::configure_agent(
     }
 
     std::cerr
-        << "rocprof_ldms: stochastic PC sampling GPU '"
+        << "rocprof_ldms: " << method_name(method_) << " PC sampling GPU '"
         << agent.name
         << "' every "
         << interval
-        << " cycles\n";
+        << (method_ == ToolConfig::Pc::Method::HostTrap ? " us" : " cycles")
+        << " (requested " << interval_ << ")\n";
 
     return true;
 }
@@ -373,8 +341,22 @@ bool PcSampler::configure_agent(
 bool PcSampler::configure(
     const ToolConfig::Pc& config)
 {
-    interval_cycles_ =
-        config.interval_cycles;  // Save the configuration.
+    sdk_callbacks_.store(0, std::memory_order_relaxed);
+    sdk_headers_received_.store(0, std::memory_order_relaxed);
+    sdk_samples_accepted_.store(0, std::memory_order_relaxed);
+    sdk_invalid_samples_.store(0, std::memory_order_relaxed);
+    sdk_filtered_headers_.store(0, std::memory_order_relaxed);
+    sdk_drops_.store(0, std::memory_order_relaxed);
+    sdk_flush_ = {};
+    sdk_summary_printed_ = false;
+    method_ = config.method;
+    interval_ = method_ == ToolConfig::Pc::Method::HostTrap ?
+        config.interval_us : config.interval_cycles;
+    if(interval_ == 0)
+    {
+        std::cerr << "rocprof_ldms: PC-sampling interval must be positive\n";
+        return false;
+    }
 
     window_.reset();  // Clear the LDMS window.
 
@@ -405,8 +387,9 @@ bool PcSampler::configure(
     if(agents_.empty())
     {
         std::cerr
-            << "rocprof_ldms: no GPU with stochastic "
-               "PC sampling was found\n";
+            << "rocprof_ldms: no GPU supports the requested "
+            << method_name(method_) << " PC-sampling method/unit; "
+            << "check GPU, driver, firmware, and ROCm support\n";
 
         return false;
     }
@@ -432,7 +415,7 @@ bool PcSampler::configure(
 
         agent->has_buffer = true;
 
-        // Configure stochastic/cycles PC sampling for this GPU and
+        // Configure the selected PC-sampling method for this GPU and
         // associate the sampling service with its buffer.
         if(!configure_agent(*agent))
             return false;
@@ -491,47 +474,30 @@ bool PcSampler::start()
 
 
 // Stop collection without destroying the configured context/buffers.
-void PcSampler::stop()
-{
-    if(!running_)
-        return;
-
-    int active = 0;
-    const rocprofiler_status_t query_status =
-        rocprofiler_context_is_active(context_, &active);
-
-    if(query_status == ROCPROFILER_STATUS_SUCCESS && active != 0)
-    {
-        check_status(
-            rocprofiler_stop_context(context_),
-            "rocprofiler_stop_context (pc)");
-    }
-    else if(query_status != ROCPROFILER_STATUS_SUCCESS &&
-            query_status != ROCPROFILER_STATUS_ERROR_CONTEXT_NOT_FOUND)
-    {
-        check_status(
-            query_status,
-            "rocprofiler_context_is_active (pc)");
-    }
-
-    running_ = false;
+bool PcSampler::stop() {
+    if(!running_) return true;
+    if(!check_status(rocprofiler_stop_context(context_), "pause pc")) return false;
+    running_=false; return true;
 }
-
 
 // Force any records still waiting in each ROCprofiler buffer
 // through buffer_callback().
-void PcSampler::flush()
+bool PcSampler::flush()
 {
+    bool ok=true;
     for(auto& agent : agents_)
     {
         if(agent->has_buffer)
         {
-            check_status(
+            const auto flush_started = TimingClock::now();
+            ok = check_status(
                 rocprofiler_flush_buffer(
                     agent->buffer),
-                "rocprofiler_flush_buffer (pc)");
+                "rocprofiler_flush_buffer (pc)") && ok;
+            sdk_flush_.add(elapsed_seconds(flush_started));
         }
     }
+    return ok;
 }
 
 
@@ -557,6 +523,24 @@ void PcSampler::shutdown()
     }
 
     agents_.clear();
+    if(!sdk_summary_printed_)
+    {
+        std::fprintf(stderr,
+            "TIMING pc_sdk_callbacks=%llu\n"
+            "TIMING pc_sdk_headers_received=%llu\n"
+            "TIMING pc_sdk_samples_accepted=%llu\n"
+            "TIMING pc_sdk_invalid_samples=%llu\n"
+            "TIMING pc_sdk_filtered_headers=%llu\n"
+            "TIMING pc_sdk_drops=%llu\n",
+            static_cast<unsigned long long>(sdk_callbacks_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(sdk_headers_received_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(sdk_samples_accepted_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(sdk_invalid_samples_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(sdk_filtered_headers_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(sdk_drops_.load(std::memory_order_relaxed)));
+        sdk_flush_.print("pc_sdk_flush");
+        sdk_summary_printed_ = true;
+    }
 }
 
 
@@ -566,43 +550,8 @@ void PcSampler::handle_record(
     AgentState& agent,
     const rocprofiler_pc_sampling_record_stochastic_v0_t& sample)
 {
-    PcRecord record{};
-
-    record.agent_id =
-        agent.id.handle;
-
-    record.timestamp =
-        sample.timestamp;
-
-    record.dispatch_id =
-        sample.dispatch_id;
-
-    record.correlation_internal =
-        sample.correlation_id.internal;
-
-    record.correlation_external =
-        sample.correlation_id.external.value;
-
-    record.code_object_id =
-        sample.pc.code_object_id;
-
-    record.code_object_offset =
-        sample.pc.code_object_offset;
-
-    record.exec_mask =
-        sample.exec_mask;
-
-    record.workgroup_x =
-        sample.workgroup_id.x;
-
-    record.workgroup_y =
-        sample.workgroup_id.y;
-
-    record.workgroup_z =
-        sample.workgroup_id.z;
-
-    record.wave_in_group =
-        sample.wave_in_group;
+    PcRecord record = common_pc_record(agent.id.handle, sample,
+                                       ToolConfig::Pc::Method::Stochastic);
 
     record.wave_count =
         sample.wave_count;
@@ -684,41 +633,6 @@ void PcSampler::handle_record(
         sample.snapshot.dual_issue_valu;
 
 
-    // Physical/logical GPU hardware location of the sampled wave.
-    record.chiplet =
-        sample.hw_id.chiplet;
-
-    record.shader_engine =
-        sample.hw_id.shader_engine_id;
-
-    record.shader_array =
-        sample.hw_id.shader_array_id;
-
-    record.cu_or_wgp_id =
-        sample.hw_id.cu_or_wgp_id;
-
-    record.simd_id =
-        sample.hw_id.simd_id;
-
-    record.wave_slot =
-        sample.hw_id.wave_id;
-
-    record.pipe_id =
-        sample.hw_id.pipe_id;
-
-    record.hardware_workgroup_slot =
-        sample.hw_id.workgroup_id;
-
-    record.vm_id =
-        sample.hw_id.vm_id;
-
-    record.queue_id =
-        sample.hw_id.queue_id;
-
-    record.ace_id =
-        sample.hw_id.microengine_id;
-
-
     // Memory counters are only meaningful when ROCprofiler marks
     // them as present for this stochastic sample.
     record.has_memory_counter =
@@ -752,8 +666,18 @@ void PcSampler::handle_record(
 }
 
 
+// Host-trap provides PC/location/correlation data but no stochastic snapshot.
+void PcSampler::handle_record(
+    AgentState& agent,
+    const rocprofiler_pc_sampling_record_host_trap_v0_t& sample)
+{
+    window_.add(common_pc_record(agent.id.handle, sample,
+                                  ToolConfig::Pc::Method::HostTrap));
+}
+
+
 // Rotate the current PC-sampling window and publish all collected
-// PcRecords as JSON LDMS messages.
+// PcRecords as compact LDMS messages.
 bool PcSampler::publish_window(
     Publisher& publisher,
     const std::string& tag,
@@ -762,68 +686,19 @@ bool PcSampler::publish_window(
     uint64_t pid,
     size_t max_records)
 {
-    auto snapshot =
-        window_.rotate();
-
-    if(snapshot.records.empty())
-        return true;
-
-    if(max_records == 0)
-        return false;
-
-    const size_t chunk_count =
-        (snapshot.records.size() + max_records - 1) / max_records;
-
-    for(size_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index)
-    {
-        const size_t begin = chunk_index * max_records;
-        const size_t end = std::min(begin + max_records, snapshot.records.size());
-
-        std::ostringstream out;
-
-        // Minimum metadata needed to identify the node/job/process/window,
-        // followed by the complete set of PC samples from this window.
-        out << '{'
-            << "\"schema\":\"rocm_pc_raw_window\","
-            << "\"producer\":\"" << json_escape(producer) << "\","
-            << "\"job_id\":\"" << json_escape(job_id) << "\","
-            << "\"pid\":" << pid << ','
-            << "\"window_start_ns\":" << snapshot.start_ns << ','
-            << "\"window_end_ns\":" << snapshot.end_ns << ','
-            << "\"window_sequence\":" << snapshot.sequence << ','
-            << "\"chunk_index\":" << chunk_index << ','
-            << "\"chunk_count\":" << chunk_count << ','
-            << "\"records_max_len\":" << max_records << ','
-            << "\"records\":[";
-
-        for(size_t i = begin; i < end; ++i)
-        {
-            if(i != begin)
-                out << ',';
-
-            write_pc_record(
-                out,
-                snapshot.records[i]);
-        }
-
-        out << "]}";
-
-        // Send the entire logical PC-sampling window as LDMS messages.
-        if(!publisher.publish(
-               tag,
-               out.str()))
-        {
-            return false;
-        }
-    }
-
-    return true;
+    // Drain SDK/HSA delivery buffers even when their 4 MiB watermark is unmet.
+    // The SDK flush completes callbacks before we rotate our publication window.
+    flush();
+    return wire::publish(publisher, tag, producer, job_id, pid, max_records,
+                         window_.rotate(), [](wire::Batch& batch, const auto& record, size_t i) {
+                             batch.pc(record, i);
+                         });
 }
 
 
 // ROCprofiler buffer callback used at runtime.
 // Receives batches of generic ROCprofiler records, filters for valid
-// stochastic-v0 PC samples, and passes each sample to handle_record().
+// host-trap/stochastic-v0 PC samples, and dispatches by the SDK record kind.
 void PcSampler::buffer_callback(
     rocprofiler_context_id_t,
     rocprofiler_buffer_id_t,
@@ -843,20 +718,20 @@ void PcSampler::buffer_callback(
         return;
     }
 
-    if(drop_count != 0)
-    {
-        std::cerr
-            << "rocprof_ldms: ROCProfiler PC buffer dropped "
-            << drop_count
-            << " records\n";
-    }
+    auto& owner = *agent->owner;
+    owner.sdk_callbacks_.fetch_add(1, std::memory_order_relaxed);
+    owner.sdk_headers_received_.fetch_add(count, std::memory_order_relaxed);
+    owner.sdk_drops_.fetch_add(drop_count, std::memory_order_relaxed);
+    uint64_t accepted = 0;
+    uint64_t invalid = 0;
+    uint64_t filtered = 0;
 
     for(size_t i = 0;
         i < count;
         ++i)
     {
         const auto* header =
-            headers[i];
+            headers ? headers[i] : nullptr;
 
         // Validate the generic ROCprofiler record header before using it.
         if(header == nullptr ||
@@ -865,6 +740,7 @@ void PcSampler::buffer_callback(
                    header->category,
                    header->kind))
         {
+            ++filtered;
             continue;
         }
 
@@ -872,6 +748,7 @@ void PcSampler::buffer_callback(
         if(header->category !=
            ROCPROFILER_BUFFER_CATEGORY_PC_SAMPLING)
         {
+            ++filtered;
             continue;
         }
 
@@ -879,30 +756,36 @@ void PcSampler::buffer_callback(
         if(header->kind ==
            ROCPROFILER_PC_SAMPLING_RECORD_INVALID_SAMPLE)
         {
+            ++invalid;
             continue;
         }
 
-        // This sampler only handles stochastic-v0 PC samples.
-        if(header->kind !=
-           ROCPROFILER_PC_SAMPLING_RECORD_STOCHASTIC_V0_SAMPLE)
+        if(header->payload == nullptr)
         {
+            ++filtered;
             continue;
         }
 
-        // We verified the record kind, so its payload can now be
-        // interpreted as a stochastic-v0 PC-sampling record.
-        const auto* sample =
-            static_cast<
-                const rocprofiler_pc_sampling_record_stochastic_v0_t*>(
-                    header->payload);
-
-        if(sample != nullptr)
+        switch(header->kind)
         {
-            agent->owner->handle_record(
-                *agent,
-                *sample);
+        case ROCPROFILER_PC_SAMPLING_RECORD_STOCHASTIC_V0_SAMPLE:
+            agent->owner->handle_record(*agent,
+                *static_cast<const rocprofiler_pc_sampling_record_stochastic_v0_t*>(header->payload));
+            ++accepted;
+            break;
+        case ROCPROFILER_PC_SAMPLING_RECORD_HOST_TRAP_V0_SAMPLE:
+            agent->owner->handle_record(*agent,
+                *static_cast<const rocprofiler_pc_sampling_record_host_trap_v0_t*>(header->payload));
+            ++accepted;
+            break;
+        default:
+            ++filtered;
+            break;
         }
     }
+    owner.sdk_samples_accepted_.fetch_add(accepted, std::memory_order_relaxed);
+    owner.sdk_invalid_samples_.fetch_add(invalid, std::memory_order_relaxed);
+    owner.sdk_filtered_headers_.fetch_add(filtered, std::memory_order_relaxed);
 }
 
 }  // namespace rocm_ldms

@@ -1,10 +1,17 @@
 #include <hip/hip_runtime.h>
 
 #include <cmath>
+#include <chrono>
+#include <csignal>
+#include <string>
+#include <thread>
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
 #include <vector>
+
+static volatile std::sig_atomic_t stop_requested = 0;
+static void request_stop(int) { stop_requested = 1; }
 
 #define HIP_CHECK(call)                                                        \
     do {                                                                       \
@@ -29,7 +36,13 @@ int main(int argc, char** argv)
     // Repeating a large vector addition keeps the GPU active long enough for
     // PC sampling. Pass a different iteration count as the first argument.
     int iterations = 20000;
-    if (argc > 1) {
+    int seconds = 0;
+    if (argc == 3 && std::string(argv[1]) == "--seconds") {
+        seconds = std::atoi(argv[2]);
+        if (seconds <= 0 || seconds > 86400) return EXIT_FAILURE;
+        std::signal(SIGINT, request_stop);
+        std::signal(SIGTERM, request_stop);
+    } else if (argc > 1) {
         iterations = std::atoi(argv[1]);
         if (iterations <= 0) {
             std::cerr << "Usage: " << argv[0] << " [positive-iterations]\n";
@@ -64,9 +77,22 @@ int main(int argc, char** argv)
     HIP_CHECK(hipEventCreate(&stop));
     HIP_CHECK(hipEventRecord(start));
 
-    for (int i = 0; i < iterations; ++i) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    unsigned long long launches = 0;
+    auto next_progress = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (int i = 0; seconds ? (!stop_requested && std::chrono::steady_clock::now() < deadline) : i < iterations; ++i) {
         vector_add<<<blocks, threads_per_block>>>(
             device_a, device_b, device_c, count);
+        ++launches;
+        if (seconds) {
+            HIP_CHECK(hipDeviceSynchronize());
+            // Bound test trace volume. This deliberate pacing is not a GPU bottleneck.
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (std::chrono::steady_clock::now() >= next_progress) {
+                std::cout << "PROGRESS kernel_launches=" << launches << std::endl;
+                next_progress = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            }
+        }
     }
 
     HIP_CHECK(hipGetLastError());
@@ -98,7 +124,7 @@ int main(int argc, char** argv)
 
     std::cout << "Vector-add verification PASSED\n"
               << "Elements: " << count << '\n'
-              << "Kernel launches: " << iterations << '\n'
+              << "Kernel launches: " << launches << '\n'
               << "GPU time: " << elapsed_ms << " ms\n";
     return EXIT_SUCCESS;
 }

@@ -2,9 +2,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <mutex>
 #include <utility>
 #include <vector>
+#include <cstddef>
 
 /*
 Generic thread-safe window that can be utilized by each ROCProfiler collection service
@@ -40,9 +42,19 @@ namespace rocm_ldms{
         std::vector<Record> records_{};
         uint64_t start_ns_ = 0;
         uint64_t sequence_ = 0;
+        bool dropping_ = false;
+        uint64_t dropped_ = 0;
     public:
         Window() : start_ns_{now_ns()} {}
 
+        void begin_discard() {
+            std::lock_guard<std::mutex> lock{mutex_};
+            dropping_=true; dropped_=records_.size(); records_.clear();
+        }
+        uint64_t end_discard() {
+            std::lock_guard<std::mutex> lock{mutex_};
+            dropping_=false; start_ns_=now_ns(); return dropped_;
+        }
         void reset(){
             std::lock_guard<std::mutex> lock{mutex_};
             records_.clear();
@@ -52,7 +64,15 @@ namespace rocm_ldms{
 
         void add(Record record){
             std::lock_guard<std::mutex> lock{mutex_};
+            if(dropping_) { ++dropped_; return; }
             records_.push_back(std::move(record));
+        }
+
+        void add_batch(std::vector<Record> records){
+            std::lock_guard<std::mutex> lock{mutex_};
+            if(dropping_) { dropped_ += records.size(); return; }
+            records_.insert(records_.end(), std::make_move_iterator(records.begin()),
+                            std::make_move_iterator(records.end()));
         }
 
         

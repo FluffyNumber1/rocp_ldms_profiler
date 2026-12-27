@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@ namespace rocm_ldms
 
 struct PcRecord
 {
+    ToolConfig::Pc::Method sampling_method = ToolConfig::Pc::Method::Stochastic;
     uint64_t agent_id = 0;
     uint64_t timestamp = 0;
     uint64_t dispatch_id = 0;
@@ -42,7 +44,8 @@ struct PcRecord
     // Wave index within the workgroup.
     uint64_t wave_in_group = 0;
 
-    // Number of waves observed by the stochastic sampler.
+    // Stochastic-only fields. For host-trap, these two unsigned fields are
+    // placeholders (0), not measurements; consult sampling_method.
     uint64_t wave_count = 0;
 
     // Whether the sampled wave issued an instruction at the sample instant.
@@ -108,8 +111,10 @@ public:
     bool configure(const ToolConfig::Pc& config);
 
     bool start();
-    void stop();
-    void flush();
+    bool stop();
+    bool flush();
+    void begin_discard() { window_.begin_discard(); }
+    uint64_t end_discard() { return window_.end_discard(); }
     void shutdown();
 
     bool publish_window(
@@ -151,8 +156,8 @@ private:
         /*
          * PC-sampling configurations supported by this GPU agent.
          *
-         * These are queried from ROCProfiler and used to select the
-         * stochastic + cycles configuration supported by the MI300.
+         * These are queried from ROCProfiler and matched against the requested
+         * method and unit; unsupported GPUs are skipped with a diagnostic.
          */
         std::vector<rocprofiler_pc_sampling_configuration_t> configurations{};
 
@@ -190,13 +195,12 @@ private:
         void* user_data);
 
     /*
-     * Find the stochastic + cycles PC-sampling configuration supported
-     * by this GPU agent.
+     * Find the requested method/unit configuration supported by this GPU.
      */
     const rocprofiler_pc_sampling_configuration_t*
-    stochastic_cycles_configuration(const AgentState& agent) const;
+    sampling_configuration(const AgentState& agent) const;
 
-    // Configure stochastic PC sampling for one specific GPU agent.
+    // Configure the selected PC-sampling method for one GPU agent.
     bool configure_agent(AgentState& agent);
 
     /*
@@ -218,6 +222,9 @@ private:
     void handle_record(
         AgentState& agent,
         const rocprofiler_pc_sampling_record_stochastic_v0_t& sample);
+    void handle_record(
+        AgentState& agent,
+        const rocprofiler_pc_sampling_record_host_trap_v0_t& sample);
 
 
     // One state object for every GPU agent managed by this sampler.
@@ -232,8 +239,20 @@ private:
      */
     Window<PcRecord> window_{};
 
-    // Requested stochastic PC-sampling interval in GPU cycles.
-    size_t interval_cycles_ = 0;
+    ToolConfig::Pc::Method method_ = ToolConfig::Pc::Method::Stochastic;
+    // Cycles for stochastic; microseconds for host-trap (ROCm 7.2 TIME unit).
+    size_t interval_ = 0;
+
+    // Callback threads add once per batch, rather than once per PC sample.
+    std::atomic<uint64_t> sdk_callbacks_{0};
+    std::atomic<uint64_t> sdk_headers_received_{0};
+    std::atomic<uint64_t> sdk_samples_accepted_{0};
+    std::atomic<uint64_t> sdk_invalid_samples_{0};
+    std::atomic<uint64_t> sdk_filtered_headers_{0};
+    std::atomic<uint64_t> sdk_drops_{0};
+    // Publication is serialized; shutdown joins that thread before final flush.
+    TimingTotal sdk_flush_{};
+    bool sdk_summary_printed_ = false;
 
     // Lifecycle state used to safely start/stop valid contexts.
     bool context_created_ = false;

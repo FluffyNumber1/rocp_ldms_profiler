@@ -1,11 +1,9 @@
+#include "wire.hpp"
 #include "device.hpp"
-#include "diagnostics.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -37,46 +35,6 @@ uint64_t now_ns() {
           .count());
 }
 
-std::string json_escape(const std::string &value) {
-  std::string output;
-  output.reserve(value.size());
-  for (char ch : value) {
-    switch (ch) {
-    case '"':
-      output += "\\\"";
-      break;
-    case '\\':
-      output += "\\\\";
-      break;
-    case '\n':
-      output += "\\n";
-      break;
-    case '\r':
-      output += "\\r";
-      break;
-    case '\t':
-      output += "\\t";
-      break;
-    default:
-      output += ch;
-      break;
-    }
-  }
-  return output;
-}
-
-void write_record(std::ostringstream &out, const DeviceRecord &record) {
-  // U64 values travel as strings because OVIS JSON integers are signed.
-  out << '{' << "\"agent_id\":\"" << record.agent_id << "\","
-      << "\"sample_timestamp\":\"" << record.sample_timestamp << "\","
-      << "\"counter_instance_id\":\"" << record.counter_instance_id << "\","
-      << "\"counter_id\":\"" << record.counter_id << "\","
-      << "\"dispatch_id\":\"" << record.dispatch_id << "\","
-      << "\"counter_name\":\"" << json_escape(record.counter_name) << "\","
-      << "\"value_valid\":\"" << record.value_valid << "\","
-      << "\"value\":" << std::setprecision(17) << record.value << '}';
-}
-
 } // namespace
 
 rocprofiler_status_t
@@ -97,7 +55,6 @@ DeviceSampler::collect_gpu_agents(rocprofiler_agent_version_t version,
     state->owner = self;
     state->id = agent_list[i]->id;
     state->ordinal = self->agents_.size();
-    state->node_id = agent_list[i]->node_id;
     state->name = agent_list[i]->name ? agent_list[i]->name : "unknown";
     self->agents_.emplace_back(std::move(state));
   }
@@ -124,6 +81,7 @@ void DeviceSampler::set_profile(
     return;
 
   const auto status = set_config(context_id, agent->profile);
+  agent->profile_ok = status == ROCPROFILER_STATUS_SUCCESS;
   if (status != ROCPROFILER_STATUS_SUCCESS) {
     std::cerr << "rocprof_ldms: setting device profile for GPU '" << agent->name
               << "' failed with ROCProfiler status " << status << '\n';
@@ -137,70 +95,31 @@ bool DeviceSampler::configure_agent(AgentState &agent) {
                     "rocprofiler_iterate_agent_supported_counters (device)"))
     return false;
 
-  std::unordered_set<std::string> requested(config_.counters.begin(),
-                                            config_.counters.end());
-  std::vector<rocprofiler_counter_id_t> selected;
-
-  for (const auto counter : supported) {
+  std::unordered_map<std::string,rocprofiler_counter_id_t> available;
+  for(auto counter : supported) {
     rocprofiler_counter_info_v0_t info{};
-    if (rocprofiler_query_counter_info(counter,
-                                       ROCPROFILER_COUNTER_INFO_VERSION_0,
-                                       &info) != ROCPROFILER_STATUS_SUCCESS ||
-        !info.name)
-      continue;
-
-    if (requested.erase(info.name) != 0) {
-      selected.push_back(counter);
-      agent.counter_names.emplace(counter.handle, info.name);
-      // Optional characterization artifact, separate from the LDMS wire schema.
-      if (const char *path = std::getenv("ROCM_LDMS_COUNTER_METADATA")) {
-        std::ofstream metadata(path, std::ios::app);
-        metadata << "{\"agent_id\":\"" << agent.id.handle << "\",\"sdk_ordinal\":"
-                 << agent.ordinal << ",\"node_id\":" << agent.node_id
-                 << ",\"counter_id\":\"" << counter.handle
-                 << "\",\"name\":\"" << json_escape(info.name)
-                 << "\",\"description\":\"" << json_escape(info.description ? info.description : "")
-                 << "\",\"block\":\"" << json_escape(info.block ? info.block : "")
-                 << "\",\"expression\":\"" << json_escape(info.expression ? info.expression : "")
-                 << "\",\"is_derived\":" << (info.is_derived ? "true" : "false");
-        rocprofiler_counter_info_v1_t dimensions{};
-        dimensions.size = sizeof(dimensions);
-        const auto dimension_status = rocprofiler_query_counter_info(
-            counter, ROCPROFILER_COUNTER_INFO_VERSION_1, &dimensions);
-        metadata << ",\"dimensions_available\":"
-                 << (dimension_status == ROCPROFILER_STATUS_SUCCESS ? "true" : "false")
-                 << ",\"instances\":[";
-        if (dimension_status == ROCPROFILER_STATUS_SUCCESS) {
-          for (uint64_t i = 0; i < dimensions.dimensions_instances_count; ++i) {
-            const auto *instance = dimensions.dimensions_instances[i];
-            if (i) metadata << ',';
-            metadata << "{\"id\":\"" << instance->instance_id << "\",\"dimensions\":[";
-            for (uint64_t j = 0; j < instance->dimensions_count; ++j) {
-              const auto *dim = instance->dimensions[j];
-              if (j) metadata << ',';
-              metadata << "{\"name\":\"" << json_escape(dim->dimension_name ? dim->dimension_name : "")
-                       << "\",\"index\":" << dim->index << '}';
-            }
-            metadata << "]}";
-          }
-        }
-        metadata << "]}\n";
-        if (!metadata) std::cerr << "rocprof_ldms: counter metadata write failed\n";
-      }
+    if(rocprofiler_query_counter_info(counter,ROCPROFILER_COUNTER_INFO_VERSION_0,&info)
+       == ROCPROFILER_STATUS_SUCCESS && info.name) {
+      available.emplace(info.name,counter);
+      agent.counter_names.emplace(counter.handle,info.name);
     }
   }
-
-  if (!requested.empty()) {
-    std::cerr << "rocprof_ldms: GPU '" << agent.name
-              << "' does not support requested device counter(s): ";
-    bool first = true;
-    for (const auto &name : requested) {
-      std::cerr << (first ? "" : ", ") << name;
-      first = false;
+  auto groups=config_.counter_groups;
+  groups.insert(groups.begin(),config_.counters);
+  for(const auto& names : groups) {
+    std::vector<rocprofiler_counter_id_t> ids;
+    for(const auto& name : names) {
+      auto found=available.find(name);
+      if(found==available.end()) { std::cerr << "unsupported counter " << name << '\n'; return false; }
+      ids.push_back(found->second);
     }
-    std::cerr << '\n';
-    return false;
+    rocprofiler_counter_config_id_t profile{};
+    if(!check_status(rocprofiler_create_counter_config(agent.id,ids.data(),ids.size(),&profile),
+                     "prepare device profile")) return false;
+    agent.profiles.push_back(profile);
   }
+  agent.profile=agent.profiles.front();
+  agent.profile_created=true;
 
   if (!check_status(rocprofiler_create_context(&agent.context),
                     "rocprofiler_create_context (device)"))
@@ -221,13 +140,6 @@ bool DeviceSampler::configure_agent(AgentState &agent) {
                                                        agent.callback_thread),
                     "rocprofiler_assign_callback_thread (device)"))
     return false;
-
-  if (!check_status(rocprofiler_create_counter_config(agent.id, selected.data(),
-                                                      selected.size(),
-                                                      &agent.profile),
-                    "rocprofiler_create_counter_config (device)"))
-    return false;
-  agent.profile_created = true;
 
   if (!check_status(
           rocprofiler_configure_device_counting_service(
@@ -286,14 +198,17 @@ bool DeviceSampler::configure(const ToolConfig::Device &config) {
 }
 
 bool DeviceSampler::start() {
-  DiagnosticTimer timer{"device_start_ns"};
+  if(sampling_thread_.joinable()) return true;
+  ++collection_epoch_;
   for (auto &agent : agents_) {
+    agent->profile_ok=false;
     if (!check_status(rocprofiler_start_context(agent->context),
                       "rocprofiler_start_context (device)")) {
-      shutdown();
+      stop();
       return false;
     }
     agent->running = true;
+    if(!agent->profile_ok) { stop(); return false; }
     std::clog << "rocprof_ldms: device counters enabled on GPU '" << agent->name
               << "' every " << config_.interval_ms << " ms; SDK ordinal=" << agent->ordinal
               << " agent_id=" << agent->id.handle << '\n';
@@ -304,8 +219,15 @@ bool DeviceSampler::start() {
   return true;
 }
 
+void DeviceSampler::update_interval(size_t interval_ms) {
+  {
+    std::lock_guard<std::mutex> lock{sampling_mutex_};
+    config_.interval_ms = interval_ms;
+  }
+  sampling_cv_.notify_one();
+}
+
 void DeviceSampler::sampling_loop() {
-  const auto interval = std::chrono::milliseconds{config_.interval_ms};
   auto next = std::chrono::steady_clock::now();
   std::unique_lock<std::mutex> lock{sampling_mutex_};
 
@@ -316,7 +238,15 @@ void DeviceSampler::sampling_loop() {
         continue;
       rocprofiler_user_data_t user_data{};
       user_data.value = now_ns();
-      DiagnosticTimer timer{"sample_ns"};
+      {
+        std::lock_guard<std::mutex> metadata_lock(agent->sample_metadata_mutex);
+        agent->sample_metadata[user_data.value]={selected_group_,collection_epoch_};
+        agent->sample_order.push_back(user_data.value);
+        if(agent->sample_order.size()>4096) {
+          agent->sample_metadata.erase(agent->sample_order.front());
+          agent->sample_order.pop_front();
+        }
+      }
       const auto status = rocprofiler_sample_device_counting_service(
           agent->context, user_data, ROCPROFILER_COUNTER_FLAG_NONE,
           nullptr, nullptr);
@@ -328,14 +258,23 @@ void DeviceSampler::sampling_loop() {
         return;
       }
       check_status(status, "rocprofiler_sample_device_counting_service");
-      Diagnostics::get().add(status == ROCPROFILER_STATUS_SUCCESS ? "sample_success" : "sample_errors", 1);
     }
     lock.lock();
 
-    next += interval;
-    if (next <= std::chrono::steady_clock::now())
-      next = std::chrono::steady_clock::now() + interval;
-    sampling_cv_.wait_until(lock, next, [this] { return sampling_stopping_; });
+    // Keep the normal cadence anchored to the last scheduled sample. An
+    // interval change wakes this wait, even during a long sampling period.
+    const auto last = next;
+    while (!sampling_stopping_) {
+      const auto ms = config_.interval_ms;
+      const auto interval = std::chrono::milliseconds{ms};
+      next = last + interval;
+      const auto now = std::chrono::steady_clock::now();
+      if (next <= now) next = now + interval;
+      if (!sampling_cv_.wait_until(lock, next, [this, ms] {
+            return sampling_stopping_ || config_.interval_ms != ms;
+          }))
+        break;
+    }
   }
 }
 
@@ -349,8 +288,123 @@ void DeviceSampler::stop_sampling_thread() {
     sampling_thread_.join();
 }
 
+std::string DeviceSampler::profile_names(size_t group) const {
+  if (group >= profile_count()) return "unknown";
+  const auto& names = group == 0 ? config_.counters : config_.counter_groups.at(group - 1);
+  std::string result;
+  for (const auto& name : names) {
+    if (!result.empty()) result += ',';
+    result += name;
+  }
+  return result.empty() ? "none" : result;
+}
+
+bool DeviceSampler::prepare_profile(const std::vector<std::string>& names,
+                                    size_t& group, std::string& error) {
+  if (agents_.empty() || names.empty() || names.size() > 64) {
+    error = "invalid_counter_request";
+    return false;
+  }
+  const std::unordered_set<std::string> unique(names.begin(), names.end());
+  if (unique.size() != names.size()) {
+    error = "duplicate_counter";
+    return false;
+  }
+
+  // The worker owns the profile bank. Buffer callbacks read counter_names and
+  // sample metadata, never this bank. Keep those callback lookup tables immutable.
+  for (size_t i = 0; i < profile_count(); ++i) {
+    const auto& existing = i == 0 ? config_.counters : config_.counter_groups[i - 1];
+    if (existing.size() == names.size() &&
+        std::is_permutation(existing.begin(), existing.end(), names.begin())) {
+      group = i;
+      return true;
+    }
+  }
+  if (profile_count() >= 64) {
+    error = "profile_limit_64";
+    return false;
+  }
+
+  // Resolve all agents first; do not create half of a multi-agent selection.
+  std::vector<std::vector<rocprofiler_counter_id_t>> ids(agents_.size());
+  for (size_t i = 0; i < agents_.size(); ++i) {
+    const auto& agent = *agents_[i];
+    if (agent.profiles.size() != profile_count()) {
+      error = "profile_bank_inconsistent";
+      return false;
+    }
+    for (const auto& name : names) {
+      const auto found = std::find_if(agent.counter_names.begin(), agent.counter_names.end(),
+                                     [&](const auto& entry) { return entry.second == name; });
+      if (found == agent.counter_names.end()) {
+        error = "unsupported_counter_" + name + "_agent_" + std::to_string(agent.ordinal);
+        return false;
+      }
+      rocprofiler_counter_id_t id{};
+      id.handle = found->first;
+      ids[i].push_back(id);
+    }
+  }
+
+  // Allocate all container storage before creating SDK handles. Until commit,
+  // this guard owns the new handles and cleans them up on any failure.
+  auto stored_names = names;
+  config_.counter_groups.reserve(config_.counter_groups.size() + 1);
+  for (auto& agent : agents_) agent->profiles.reserve(profile_count() + 1);
+  struct PendingProfiles {
+    std::vector<rocprofiler_counter_config_id_t> handles;
+    size_t created = 0;
+    ~PendingProfiles() {
+      for (size_t i = 0; i < created; ++i)
+        check_status(rocprofiler_destroy_counter_config(handles[i]),
+                     "release uncommitted device profile");
+    }
+  } pending{std::vector<rocprofiler_counter_config_id_t>(agents_.size()), 0};
+
+  for (size_t i = 0; i < agents_.size(); ++i) {
+    const auto status = rocprofiler_create_counter_config(
+        agents_[i]->id, ids[i].data(), ids[i].size(), &pending.handles[i]);
+    if (status != ROCPROFILER_STATUS_SUCCESS) {
+      error = "profile_create_failed_agent_" + std::to_string(agents_[i]->ordinal) +
+              "_sdk_" + std::to_string(static_cast<int>(status));
+      return false;
+    }
+    ++pending.created;
+  }
+
+  group = profile_count();
+  for (size_t i = 0; i < agents_.size(); ++i)
+    agents_[i]->profiles.push_back(pending.handles[i]);
+  config_.counter_groups.push_back(std::move(stored_names));
+  pending.created = 0; // Ownership transferred to agents_; shutdown releases them.
+  return true;
+}
+
+bool DeviceSampler::select_profile(size_t group,size_t interval_ms) {
+  if(group>=profile_count() || interval_ms<10 || interval_ms>60000 || sampling_thread_.joinable()) return false;
+  for(const auto& agent : agents_) if(agent->running) return false;
+  for(auto& agent : agents_) agent->profile=agent->profiles.at(group);
+  config_.interval_ms=interval_ms;
+  selected_group_=group;
+  return true;
+}
+bool DeviceSampler::stop() {
+  stop_sampling_thread();
+  bool ok=true;
+  for(auto& agent : agents_) if(agent->running) {
+    if(check_status(rocprofiler_stop_context(agent->context),"pause device")) agent->running=false;
+    else ok=false;
+  }
+  return ok;
+}
+bool DeviceSampler::flush() {
+  bool ok=true;
+  for(auto& agent : agents_) if(agent->buffer_created)
+    ok=check_status(rocprofiler_flush_buffer(agent->buffer),"drain device") && ok;
+  return ok;
+}
 void DeviceSampler::shutdown() {
-  DiagnosticTimer timer{"device_shutdown_ns"};
   stop_sampling_thread();
 
   for (auto &agent : agents_) {
@@ -369,11 +423,10 @@ void DeviceSampler::shutdown() {
                    "rocprofiler_destroy_buffer (device)");
       agent->buffer_created = false;
     }
-    if (agent->profile_created) {
-      check_status(rocprofiler_destroy_counter_config(agent->profile),
-                   "rocprofiler_destroy_counter_config (device)");
-      agent->profile_created = false;
-    }
+    for(auto profile : agent->profiles)
+      check_status(rocprofiler_destroy_counter_config(profile), "destroy device profile");
+    agent->profiles.clear();
+    agent->profile_created=false;
   }
 }
 
@@ -385,9 +438,6 @@ void DeviceSampler::buffer_callback(rocprofiler_context_id_t,
   auto *agent = static_cast<AgentState *>(user_data);
   if (!agent || !agent->owner)
     return;
-  DiagnosticTimer timer{"device_callback_ns"};
-  Diagnostics::get().add("buffer_drops", drop_count);
-  size_t accepted_records = 0;
 
   if (drop_count)
     std::cerr << "rocprof_ldms: ROCProfiler device buffer dropped "
@@ -415,6 +465,15 @@ void DeviceSampler::buffer_callback(rocprofiler_context_id_t,
     DeviceRecord record{};
     record.agent_id = source->agent_id.handle;
     record.sample_timestamp = source->user_data.value;
+    record.counter_group=UINT64_MAX; // unknown if the bounded history expired
+    {
+      std::lock_guard<std::mutex> metadata_lock(agent->sample_metadata_mutex);
+      auto found=agent->sample_metadata.find(source->user_data.value);
+      if(found!=agent->sample_metadata.end()) {
+        record.counter_group=found->second.first;
+        record.collection_epoch=found->second.second;
+      }
+    }
     record.counter_instance_id = source->id;
     record.counter_id = counter_id.handle;
     record.dispatch_id = source->dispatch_id;
@@ -425,19 +484,16 @@ void DeviceSampler::buffer_callback(rocprofiler_context_id_t,
     record.counter_name =
         name == agent->counter_names.end() ? "unknown" : name->second;
     agent->owner->window_.add(std::move(record));
-    ++accepted_records;
   }
-  Diagnostics::get().add("callback_records", accepted_records);
 }
 
 bool DeviceSampler::publish_window(Publisher &publisher, const std::string &tag,
                                    const std::string &producer,
                                    const std::string &job_id, uint64_t pid,
                                    size_t max_records) {
-  // The SDK buffer and our publication window are separate queues. Test this
-  // explicitly: the historical behavior only flushes at watermark/shutdown.
+  // The SDK buffer and our publication window are separate queues. Flush
+  // buffered SDK records before rotation when periodic delivery is requested.
   if (config_.flush_on_window) {
-    DiagnosticTimer timer{"flush_ns"};
     for (auto &agent : agents_) {
       if (agent->buffer_created) {
         const auto status = rocprofiler_flush_buffer(agent->buffer);
@@ -446,42 +502,10 @@ bool DeviceSampler::publish_window(Publisher &publisher, const std::string &tag,
       }
     }
   }
-  auto snapshot = window_.rotate();
-  if (snapshot.records.empty())
-    return true;
-  if (max_records == 0)
-    return false;
-
-  const size_t chunk_count =
-      (snapshot.records.size() + max_records - 1) / max_records;
-  Diagnostics::get().add("window_records", snapshot.records.size());
-  Diagnostics::get().window(snapshot.sequence, snapshot.records.size(), chunk_count);
-  if (publisher.discard()) return true;
-  DiagnosticTimer timer{"device_encode_publish_ns"};
-  for (size_t chunk = 0; chunk < chunk_count; ++chunk) {
-    const size_t begin = chunk * max_records;
-    const size_t end = std::min(begin + max_records, snapshot.records.size());
-    std::ostringstream out;
-    out << '{' << "\"schema\":\"rocm_device_raw_window\","
-        << "\"producer\":\"" << json_escape(producer) << "\","
-        << "\"job_id\":\"" << json_escape(job_id) << "\","
-        << "\"pid\":" << pid << ','
-        << "\"window_start_ns\":" << snapshot.start_ns << ','
-        << "\"window_end_ns\":" << snapshot.end_ns << ','
-        << "\"window_sequence\":" << snapshot.sequence << ','
-        << "\"chunk_index\":" << chunk << ','
-        << "\"chunk_count\":" << chunk_count << ','
-        << "\"records_max_len\":" << max_records << ',' << "\"records\":[";
-    for (size_t i = begin; i < end; ++i) {
-      if (i != begin)
-        out << ',';
-      write_record(out, snapshot.records[i]);
-    }
-    out << "]}";
-    if (!publisher.publish(tag, out.str()))
-      return false;
-  }
-  return true;
+  return wire::publish(publisher, tag, producer, job_id, pid, max_records,
+                       window_.rotate(), [](wire::Batch& batch, const auto& record, size_t i) {
+                         batch.device(record, i);
+                       });
 }
 
 } // namespace rocm_ldms

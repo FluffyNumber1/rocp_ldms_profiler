@@ -81,6 +81,10 @@ class TraceSampler {
 public:
   bool configure(const ToolConfig::Trace &config);
   bool start();
+  bool stop();
+  bool flush();
+  void begin_discard() { window_.begin_discard(); }
+  uint64_t end_discard() { return window_.end_discard(); }
   void shutdown();
 
   bool publish_window(Publisher &publisher, const std::string &tag,
@@ -97,16 +101,19 @@ private:
   static std::string kind_name(rocprofiler_buffer_tracing_kind_t kind);
   static std::string operation_name(rocprofiler_buffer_tracing_kind_t kind,
                                     rocprofiler_tracing_operation_t operation);
-  static TraceRecord common_record(rocprofiler_buffer_tracing_kind_t kind,
+  TraceRecord common_record(rocprofiler_buffer_tracing_kind_t kind,
                                    rocprofiler_tracing_operation_t operation);
 
   bool configure_kind(rocprofiler_buffer_tracing_kind_t kind);
-  void handle_header(const rocprofiler_record_header_t &header);
+  void handle_header(const rocprofiler_record_header_t &header,
+                     std::vector<TraceRecord> *batch = nullptr);
 
   rocprofiler_context_id_t context_{};
   rocprofiler_buffer_id_t buffer_{};
   rocprofiler_callback_thread_t callback_thread_{};
   Window<TraceRecord> window_{};
+  bool flush_on_window_ = false;
+  bool batched_callbacks_ = false;
   bool context_created_ = false;
   bool buffer_created_ = false;
   bool running_ = false;

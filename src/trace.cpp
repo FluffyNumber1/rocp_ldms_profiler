@@ -1,8 +1,11 @@
+#include "wire.hpp"
 #include "trace.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <vector>
 
@@ -18,102 +21,6 @@ bool check_status(rocprofiler_status_t status, const char *operation) {
   std::cerr << "rocprof_ldms: " << operation
             << " failed with ROCProfiler status " << status << '\n';
   return false;
-}
-
-std::string json_escape(const std::string &value) {
-  std::string output;
-  output.reserve(value.size());
-  for (char ch : value) {
-    switch (ch) {
-    case '"':
-      output += "\\\"";
-      break;
-    case '\\':
-      output += "\\\\";
-      break;
-    case '\n':
-      output += "\\n";
-      break;
-    case '\r':
-      output += "\\r";
-      break;
-    case '\t':
-      output += "\\t";
-      break;
-    default:
-      output += ch;
-      break;
-    }
-  }
-  return output;
-}
-
-void write_u64(std::ostringstream &out, const char *name, uint64_t value) {
-  out << '"' << name << "\":\"" << value << '\"';
-}
-
-void write_record(std::ostringstream &out, const TraceRecord &record) {
-  out << '{';
-  write_u64(out, "valid_fields", record.valid_fields);
-  out << ',';
-  write_u64(out, "kind", record.kind);
-  out << ',';
-  write_u64(out, "operation", record.operation);
-  out << ',';
-  out << "\"kind_name\":\"" << json_escape(record.kind_name) << "\",";
-  out << "\"operation_name\":\"" << json_escape(record.operation_name) << "\",";
-  write_u64(out, "start_timestamp", record.start_timestamp);
-  out << ',';
-  write_u64(out, "end_timestamp", record.end_timestamp);
-  out << ',';
-  write_u64(out, "correlation_internal", record.correlation_internal);
-  out << ',';
-  write_u64(out, "correlation_external", record.correlation_external);
-  out << ',';
-  write_u64(out, "thread_id", record.thread_id);
-  out << ',';
-  write_u64(out, "agent_id", record.agent_id);
-  out << ',';
-  write_u64(out, "queue_id", record.queue_id);
-  out << ',';
-  write_u64(out, "kernel_id", record.kernel_id);
-  out << ',';
-  write_u64(out, "dispatch_id", record.dispatch_id);
-  out << ',';
-  write_u64(out, "src_agent_id", record.src_agent_id);
-  out << ',';
-  write_u64(out, "dst_agent_id", record.dst_agent_id);
-  out << ',';
-  write_u64(out, "bytes", record.bytes);
-  out << ',';
-  write_u64(out, "address", record.address);
-  out << ',';
-  write_u64(out, "src_address", record.src_address);
-  out << ',';
-  write_u64(out, "dst_address", record.dst_address);
-  out << ',';
-  write_u64(out, "flags", record.flags);
-  out << ',';
-  write_u64(out, "version", record.version);
-  out << ',';
-  write_u64(out, "instance", record.instance);
-  out << ',';
-  write_u64(out, "private_segment_size", record.private_segment_size);
-  out << ',';
-  write_u64(out, "group_segment_size", record.group_segment_size);
-  out << ',';
-  write_u64(out, "workgroup_x", record.workgroup_x);
-  out << ',';
-  write_u64(out, "workgroup_y", record.workgroup_y);
-  out << ',';
-  write_u64(out, "workgroup_z", record.workgroup_z);
-  out << ',';
-  write_u64(out, "grid_x", record.grid_x);
-  out << ',';
-  write_u64(out, "grid_y", record.grid_y);
-  out << ',';
-  write_u64(out, "grid_z", record.grid_z);
-  out << '}';
 }
 
 template <typename Correlation>
@@ -151,8 +58,20 @@ TraceSampler::common_record(rocprofiler_buffer_tracing_kind_t kind,
   TraceRecord output{};
   output.kind = static_cast<uint64_t>(kind);
   output.operation = static_cast<uint64_t>(operation);
-  output.kind_name = kind_name(kind);
-  output.operation_name = operation_name(kind, operation);
+  if (batched_callbacks_) {
+    using Names = std::pair<std::string, std::string>;
+    // Callback threads own their caches; there is no per-record cache lock.
+    static thread_local std::map<std::pair<uint64_t, uint64_t>, Names> names;
+    const auto key = std::make_pair(output.kind, output.operation);
+    auto found = names.find(key);
+    if (found == names.end())
+      found = names.emplace(key, Names{kind_name(kind), operation_name(kind, operation)}).first;
+    output.kind_name = found->second.first;
+    output.operation_name = found->second.second;
+  } else {
+    output.kind_name = kind_name(kind);
+    output.operation_name = operation_name(kind, operation);
+  }
   return output;
 }
 
@@ -163,6 +82,8 @@ bool TraceSampler::configure_kind(rocprofiler_buffer_tracing_kind_t kind) {
 }
 
 bool TraceSampler::configure(const ToolConfig::Trace &config) {
+  flush_on_window_ = config.flush_on_window;
+  batched_callbacks_ = config.batched_callbacks;
   window_.reset();
   if (!check_status(rocprofiler_create_context(&context_),
                     "rocprofiler_create_context (trace)"))
@@ -228,6 +149,14 @@ bool TraceSampler::start() {
   return true;
 }
 
+bool TraceSampler::stop() {
+  if(!running_) return true;
+  if(!check_status(rocprofiler_stop_context(context_),"pause trace")) return false;
+  running_=false; return true;
+}
+bool TraceSampler::flush() {
+  return !buffer_created_ || check_status(rocprofiler_flush_buffer(buffer_),"drain trace");
+}
 void TraceSampler::shutdown() {
   if (running_) {
     int active = 0;
@@ -250,7 +179,8 @@ void TraceSampler::shutdown() {
   }
 }
 
-void TraceSampler::handle_header(const rocprofiler_record_header_t &header) {
+void TraceSampler::handle_header(const rocprofiler_record_header_t &header,
+                                 std::vector<TraceRecord> *batch) {
   const auto kind = static_cast<rocprofiler_buffer_tracing_kind_t>(header.kind);
   TraceRecord output{};
 
@@ -393,7 +323,10 @@ void TraceSampler::handle_header(const rocprofiler_record_header_t &header) {
     return;
   }
 
-  window_.add(std::move(output));
+  if (batch) batch->push_back(std::move(output));
+  else {
+    window_.add(std::move(output));
+  }
 }
 
 void TraceSampler::buffer_callback(rocprofiler_context_id_t,
@@ -408,6 +341,8 @@ void TraceSampler::buffer_callback(rocprofiler_context_id_t,
     std::cerr << "rocprof_ldms: ROCProfiler trace buffer dropped " << drop_count
               << " records\n";
 
+  std::vector<TraceRecord> batch;
+  if (self->batched_callbacks_) batch.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     const auto *header = headers[i];
     if (!header ||
@@ -415,7 +350,10 @@ void TraceSampler::buffer_callback(rocprofiler_context_id_t,
                                                                header->kind) ||
         header->category != ROCPROFILER_BUFFER_CATEGORY_TRACING)
       continue;
-    self->handle_header(*header);
+    self->handle_header(*header, self->batched_callbacks_ ? &batch : nullptr);
+  }
+  if (!batch.empty()) {
+    self->window_.add_batch(std::move(batch));
   }
 }
 
@@ -423,38 +361,17 @@ bool TraceSampler::publish_window(Publisher &publisher, const std::string &tag,
                                   const std::string &producer,
                                   const std::string &job_id, uint64_t pid,
                                   size_t max_records) {
-  auto snapshot = window_.rotate();
-  if (snapshot.records.empty())
-    return true;
-  if (max_records == 0)
-    return false;
-
-  const size_t chunk_count =
-      (snapshot.records.size() + max_records - 1) / max_records;
-  for (size_t chunk = 0; chunk < chunk_count; ++chunk) {
-    const size_t begin = chunk * max_records;
-    const size_t end = std::min(begin + max_records, snapshot.records.size());
-    std::ostringstream out;
-    out << '{' << "\"schema\":\"rocm_trace_raw_window\","
-        << "\"producer\":\"" << json_escape(producer) << "\","
-        << "\"job_id\":\"" << json_escape(job_id) << "\","
-        << "\"pid\":" << pid << ','
-        << "\"window_start_ns\":" << snapshot.start_ns << ','
-        << "\"window_end_ns\":" << snapshot.end_ns << ','
-        << "\"window_sequence\":" << snapshot.sequence << ','
-        << "\"chunk_index\":" << chunk << ','
-        << "\"chunk_count\":" << chunk_count << ','
-        << "\"records_max_len\":" << max_records << ',' << "\"records\":[";
-    for (size_t i = begin; i < end; ++i) {
-      if (i != begin)
-        out << ',';
-      write_record(out, snapshot.records[i]);
-    }
-    out << "]}";
-    if (!publisher.publish(tag, out.str()))
-      return false;
+  // SDK delivery and LDMS publication use separate buffers. Low-rate streams
+  // may never reach the SDK watermark during a live query without this flush.
+  if (flush_on_window_ && buffer_created_) {
+    const auto status = rocprofiler_flush_buffer(buffer_);
+    if (status != ROCPROFILER_STATUS_ERROR_FINALIZED)
+      check_status(status, "rocprofiler_flush_buffer (periodic trace)");
   }
-  return true;
+  return wire::publish(publisher, tag, producer, job_id, pid, max_records,
+                       window_.rotate(), [](wire::Batch& batch, const auto& record, size_t i) {
+                         batch.trace(record, i);
+                       });
 }
 
 } // namespace rocm_ldms

@@ -1,14 +1,9 @@
 # Compiler output
 /build/
-/ldms/*.o
-/ldms/*.d
-/ldms/*.so
+/rocp-native-control.tar.gz
+/rocprof-*-results.tar.gz
 
-# Site-specific build recipes stay local
-/Makefile
-/ldms/Makefile
-
-# Local research and meeting materials
-/experiments/
-/presentation/
-/.chart-data-*/
+# Python output and local environments
+__pycache__/
+.venv/
+/rocprof-control-fat1.tar.gz
