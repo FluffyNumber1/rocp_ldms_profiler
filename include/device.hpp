@@ -82,7 +82,6 @@ private:
     std::unordered_map<uint64_t, std::string> counter_names{};
     bool context_created = false;
     bool buffer_created = false;
-    bool profile_created = false;
     bool profile_ok = false;
     std::vector<rocprofiler_counter_config_id_t> profiles;
     std::mutex sample_metadata_mutex;

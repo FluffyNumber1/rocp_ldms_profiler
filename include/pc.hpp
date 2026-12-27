@@ -250,8 +250,6 @@ private:
     std::atomic<uint64_t> sdk_invalid_samples_{0};
     std::atomic<uint64_t> sdk_filtered_headers_{0};
     std::atomic<uint64_t> sdk_drops_{0};
-    // Publication is serialized; shutdown joins that thread before final flush.
-    TimingTotal sdk_flush_{};
     bool sdk_summary_printed_ = false;
 
     // Lifecycle state used to safely start/stop valid contexts.

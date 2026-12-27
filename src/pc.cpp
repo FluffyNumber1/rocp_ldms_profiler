@@ -1,7 +1,7 @@
-#include "wire.hpp"
 #include "pc.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -347,7 +347,6 @@ bool PcSampler::configure(
     sdk_invalid_samples_.store(0, std::memory_order_relaxed);
     sdk_filtered_headers_.store(0, std::memory_order_relaxed);
     sdk_drops_.store(0, std::memory_order_relaxed);
-    sdk_flush_ = {};
     sdk_summary_printed_ = false;
     method_ = config.method;
     interval_ = method_ == ToolConfig::Pc::Method::HostTrap ?
@@ -489,12 +488,10 @@ bool PcSampler::flush()
     {
         if(agent->has_buffer)
         {
-            const auto flush_started = TimingClock::now();
             ok = check_status(
                 rocprofiler_flush_buffer(
                     agent->buffer),
                 "rocprofiler_flush_buffer (pc)") && ok;
-            sdk_flush_.add(elapsed_seconds(flush_started));
         }
     }
     return ok;
@@ -538,7 +535,6 @@ void PcSampler::shutdown()
             static_cast<unsigned long long>(sdk_invalid_samples_.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(sdk_filtered_headers_.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(sdk_drops_.load(std::memory_order_relaxed)));
-        sdk_flush_.print("pc_sdk_flush");
         sdk_summary_printed_ = true;
     }
 }
@@ -678,6 +674,65 @@ void PcSampler::handle_record(
 
 // Rotate the current PC-sampling window and publish all collected
 // PcRecords as compact LDMS messages.
+static void write_record(JsonRow& row, const PcRecord& record) {
+    row.field("sampling_method", std::string(method_name(record.sampling_method)));
+    row.field("agent_id", record.agent_id);
+    row.field("timestamp", record.timestamp);
+    row.field("dispatch_id", record.dispatch_id);
+    row.field("correlation_internal", record.correlation_internal);
+    row.field("correlation_external", record.correlation_external);
+    row.field("code_object_id", record.code_object_id);
+    row.field("code_object_offset", record.code_object_offset);
+    row.field("exec_mask", record.exec_mask);
+    row.field("workgroup_x", record.workgroup_x);
+    row.field("workgroup_y", record.workgroup_y);
+    row.field("workgroup_z", record.workgroup_z);
+    row.field("wave_in_group", record.wave_in_group);
+    row.field("wave_count", record.wave_count);
+    row.field("wave_issued", record.wave_issued);
+    row.field("instruction_type", record.instruction_type);
+    row.field("reason_not_issued", record.reason_not_issued);
+    row.field("issue_valu", record.issue_valu);
+    row.field("issue_matrix", record.issue_matrix);
+    row.field("issue_lds", record.issue_lds);
+    row.field("issue_lds_direct", record.issue_lds_direct);
+    row.field("issue_scalar", record.issue_scalar);
+    row.field("issue_vmem_tex", record.issue_vmem_tex);
+    row.field("issue_flat", record.issue_flat);
+    row.field("issue_exp", record.issue_exp);
+    row.field("issue_misc", record.issue_misc);
+    row.field("issue_brmsg", record.issue_brmsg);
+    row.field("stall_valu", record.stall_valu);
+    row.field("stall_matrix", record.stall_matrix);
+    row.field("stall_lds", record.stall_lds);
+    row.field("stall_lds_direct", record.stall_lds_direct);
+    row.field("stall_scalar", record.stall_scalar);
+    row.field("stall_vmem_tex", record.stall_vmem_tex);
+    row.field("stall_flat", record.stall_flat);
+    row.field("stall_exp", record.stall_exp);
+    row.field("stall_misc", record.stall_misc);
+    row.field("stall_brmsg", record.stall_brmsg);
+    row.field("dual_issue_valu", record.dual_issue_valu);
+    row.field("chiplet", record.chiplet);
+    row.field("shader_engine", record.shader_engine);
+    row.field("shader_array", record.shader_array);
+    row.field("cu_or_wgp_id", record.cu_or_wgp_id);
+    row.field("simd_id", record.simd_id);
+    row.field("wave_slot", record.wave_slot);
+    row.field("pipe_id", record.pipe_id);
+    row.field("hardware_workgroup_slot", record.hardware_workgroup_slot);
+    row.field("vm_id", record.vm_id);
+    row.field("queue_id", record.queue_id);
+    row.field("ace_id", record.ace_id);
+    row.field("has_memory_counter", record.has_memory_counter);
+    row.field("memory_load_count", record.memory_load_count);
+    row.field("memory_store_count", record.memory_store_count);
+    row.field("memory_bvh_count", record.memory_bvh_count);
+    row.field("memory_sample_count", record.memory_sample_count);
+    row.field("memory_ds_count", record.memory_ds_count);
+    row.field("memory_km_count", record.memory_km_count);
+}
+
 bool PcSampler::publish_window(
     Publisher& publisher,
     const std::string& tag,
@@ -689,10 +744,8 @@ bool PcSampler::publish_window(
     // Drain SDK/HSA delivery buffers even when their 4 MiB watermark is unmet.
     // The SDK flush completes callbacks before we rotate our publication window.
     flush();
-    return wire::publish(publisher, tag, producer, job_id, pid, max_records,
-                         window_.rotate(), [](wire::Batch& batch, const auto& record, size_t i) {
-                             batch.pc(record, i);
-                         });
+    return publisher.publish_window(tag, producer, job_id, pid, max_records,
+                                    window_.rotate(), write_record);
 }
 
 

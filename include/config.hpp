@@ -6,11 +6,8 @@
 
 namespace rocm_ldms{
     struct ToolConfig{
-        enum class OutputMode { Publish, Discard, Encode };
 
         struct Tool{
-            bool noop = false;
-            OutputMode output_mode = OutputMode::Publish;
             size_t window_ms = 1000;
             size_t max_records_per_message = 256;
             // Limit includes the encoded payload and terminating NUL.

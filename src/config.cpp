@@ -110,12 +110,11 @@ namespace rocm_ldms{
 
         if(full == "device.agents") config.device.agents = value;
         else if(full == "device.flush_on_window") config.device.flush_on_window = parse_bool(value);
-        else if(full == "tool.noop") config.tool.noop = parse_bool(value);
         else if(full == "tool.output_mode") {
-            if(value == "publish") config.tool.output_mode = ToolConfig::OutputMode::Publish;
-            else if(value == "discard") config.tool.output_mode = ToolConfig::OutputMode::Discard;
-            else if(value == "encode") config.tool.output_mode = ToolConfig::OutputMode::Encode;
-            else throw std::runtime_error{"tool.output_mode must be publish, discard or encode"};
+            if(value != "publish") throw std::runtime_error{"Only output_mode=publish is supported"};
+        }
+        else if(full == "tool.noop") {
+            if(parse_bool(value)) throw std::runtime_error{"tool.noop is no longer supported"};
         }
         else if(full == "tool.window_ms") config.tool.window_ms = parse_size(value, full);
         else if(full == "tool.max_records_per_message")
@@ -126,7 +125,7 @@ namespace rocm_ldms{
         else if(full == "ldms.port") config.ldms.port = value;
         else if(full == "ldms.xprt") config.ldms.xprt = value;
         else if(full == "ldms.auth") config.ldms.auth = value;
-        // Accept existing fat1 INIs without making the wire type selectable.
+        // Accept existing INIs without making the wire type selectable.
         else if(full == "ldms.message_type") {
             if(value != "string")
                 throw std::runtime_error{"Only LDMS STRING transport is supported. Remove ldms.message_type or set it to string."};
@@ -186,7 +185,7 @@ namespace rocm_ldms{
         }
         else if(full == "trace.enabled") config.trace.enabled = parse_bool(value);
         else if(full == "trace.flush_on_window") config.trace.flush_on_window = parse_bool(value);
-        // Legacy fat1 INIs may still specify this retired encoder optimization.
+        // Legacy INIs may still specify this retired encoder optimization.
         else if(full == "trace.fast_json") (void)parse_bool(value);
         else if(full == "trace.batched_callbacks") config.trace.batched_callbacks = parse_bool(value);
         else if(full == "trace.hip_runtime") config.trace.hip_runtime = parse_bool(value);

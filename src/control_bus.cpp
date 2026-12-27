@@ -42,7 +42,7 @@ int ControlBus::message_event(ldms_msg_event_t ev, void* arg) {
 bool ControlBus::open(const ToolConfig::Ldms& cfg, const std::string& tag) {
   if (rail_ || subscription_) return false;
   auto* local=new Ref(state_);
-  subscription_=ldms_msg_subscribe(tag.c_str(),0,message_event,local,"rocprof-control-v2");
+  subscription_=ldms_msg_subscribe(tag.c_str(),0,message_event,local,"rocprof-control");
   if (!subscription_) { delete local; return false; }
   rail_=ldms_xprt_rail_new(cfg.xprt.c_str(),1,LDMS_UNLIMITED,LDMS_UNLIMITED,cfg.auth.c_str(),nullptr);
   if (!rail_) { close(); return false; }
@@ -76,17 +76,30 @@ bool ControlBus::healthy() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
   return state_->connected && state_->subscribed && !state_->error && !state_->stopped;
 }
-bool ControlBus::receive(std::string& value,std::chrono::milliseconds timeout) {
+bool ControlBus::wait_until(std::chrono::steady_clock::time_point deadline,
+                            std::string& message) {
   std::unique_lock<std::mutex> lock(state_->mutex);
-  state_->cv.wait_for(lock,timeout,[&]{return !state_->queue.empty() || state_->stopped;});
-  if (state_->queue.empty()) return false;
-  value=std::move(state_->queue.front()); state_->queue.pop_front(); return true;
-}
-void ControlBus::close() {
-  {
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    state_->stopped=true; state_->cv.notify_all();
+  state_->cv.wait_until(lock, deadline, [&] {
+    return state_->stopped || !state_->queue.empty();
+  });
+  if (state_->stopped) return false;
+
+  message.clear();
+  if (!state_->queue.empty()) {
+    message = std::move(state_->queue.front());
+    state_->queue.pop_front();
   }
+  return true;
+}
+
+void ControlBus::stop_waiting() {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  state_->stopped = true;
+  state_->cv.notify_all();
+}
+
+void ControlBus::close() {
+  stop_waiting();
   if (subscription_) { ldms_msg_client_close(subscription_); subscription_=nullptr; }
   if (rail_) { ldms_xprt_close(rail_); ldms_xprt_put(rail_,"rocprof-control"); rail_=nullptr; }
 }

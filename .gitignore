@@ -1,9 +1,24 @@
-# Compiler output
+# Local builds and run artifacts
 /build/
-/rocp-native-control.tar.gz
-/rocprof-*-results.tar.gz
+*.tar
+*.tar.gz
+*.tgz
+*.tar.xz
+*.tar.bz2
+*.tar.zst
+*.zip
+*.log
+*.DAT.*
+*.OFFSET.*
+/manual-run-path.txt
+/*-env.sh
+/job-control.conf
 
-# Python output and local environments
+# Site-specific instructions, run results and historical notes
+/control/
+/experiments/
+/ldms/CONTROL_PLANE_DESIGN.md
+
+# Local environments
 __pycache__/
 .venv/
-/rocprof-control-fat1.tar.gz

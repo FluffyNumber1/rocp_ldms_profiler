@@ -1,4 +1,3 @@
-#include "wire.hpp"
 #include "device.hpp"
 
 #include <algorithm>
@@ -119,7 +118,6 @@ bool DeviceSampler::configure_agent(AgentState &agent) {
     agent.profiles.push_back(profile);
   }
   agent.profile=agent.profiles.front();
-  agent.profile_created=true;
 
   if (!check_status(rocprofiler_create_context(&agent.context),
                     "rocprofiler_create_context (device)"))
@@ -426,7 +424,6 @@ void DeviceSampler::shutdown() {
     for(auto profile : agent->profiles)
       check_status(rocprofiler_destroy_counter_config(profile), "destroy device profile");
     agent->profiles.clear();
-    agent->profile_created=false;
   }
 }
 
@@ -487,6 +484,27 @@ void DeviceSampler::buffer_callback(rocprofiler_context_id_t,
   }
 }
 
+static void write_record(JsonRow& row, const DeviceRecord& record) {
+  row.field("agent_id", record.agent_id);
+  row.field("sample_timestamp", record.sample_timestamp);
+  row.field("counter_instance_id", record.counter_instance_id);
+  row.field("counter_id", record.counter_id);
+  row.field("dispatch_id", record.dispatch_id);
+  row.field("counter_name", record.counter_name);
+  row.field("value_valid", record.value_valid);
+  row.field("value", record.value);
+  row.field("collection_method", record.collection_method);
+  row.field("kernel_id", record.kernel_id);
+  row.field("kernel_name", record.kernel_name);
+  row.field("counter_group", record.counter_group);
+  row.field("replay_pass", record.replay_pass);
+  row.field("replay_pass_count", record.replay_pass_count);
+  row.field("requested_pass_count", record.requested_pass_count);
+  row.field("dispatch_start_ns", record.dispatch_start_ns);
+  row.field("dispatch_end_ns", record.dispatch_end_ns);
+  row.field("collection_epoch", record.collection_epoch);
+}
+
 bool DeviceSampler::publish_window(Publisher &publisher, const std::string &tag,
                                    const std::string &producer,
                                    const std::string &job_id, uint64_t pid,
@@ -502,10 +520,8 @@ bool DeviceSampler::publish_window(Publisher &publisher, const std::string &tag,
       }
     }
   }
-  return wire::publish(publisher, tag, producer, job_id, pid, max_records,
-                       window_.rotate(), [](wire::Batch& batch, const auto& record, size_t i) {
-                         batch.device(record, i);
-                       });
+  return publisher.publish_window(tag, producer, job_id, pid, max_records,
+                                  window_.rotate(), write_record);
 }
 
 } // namespace rocm_ldms

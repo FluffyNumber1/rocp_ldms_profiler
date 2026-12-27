@@ -18,7 +18,9 @@ class ControlBus {
   ~ControlBus();
   bool open(const ToolConfig::Ldms&, const std::string& receive_tag);
   bool send(const std::string& tag, const std::string& payload);
-  bool receive(std::string&, std::chrono::milliseconds timeout);
+  // Returns false on shutdown. An empty message means the deadline expired.
+  bool wait_until(std::chrono::steady_clock::time_point deadline, std::string& message);
+  void stop_waiting();
   bool healthy() const;
   void close();
  private:

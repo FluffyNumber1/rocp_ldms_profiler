@@ -1,4 +1,3 @@
-#include "wire.hpp"
 #include "trace.hpp"
 
 #include <algorithm>
@@ -357,6 +356,40 @@ void TraceSampler::buffer_callback(rocprofiler_context_id_t,
   }
 }
 
+static void write_record(JsonRow& row, const TraceRecord& record) {
+  row.field("valid_fields", record.valid_fields);
+  row.field("kind", record.kind);
+  row.field("operation", record.operation);
+  row.field("kind_name", record.kind_name);
+  row.field("operation_name", record.operation_name);
+  row.field("start_timestamp", record.start_timestamp);
+  row.field("end_timestamp", record.end_timestamp);
+  row.field("correlation_internal", record.correlation_internal);
+  row.field("correlation_external", record.correlation_external);
+  row.field("thread_id", record.thread_id);
+  row.field("agent_id", record.agent_id);
+  row.field("queue_id", record.queue_id);
+  row.field("kernel_id", record.kernel_id);
+  row.field("dispatch_id", record.dispatch_id);
+  row.field("src_agent_id", record.src_agent_id);
+  row.field("dst_agent_id", record.dst_agent_id);
+  row.field("bytes", record.bytes);
+  row.field("address", record.address);
+  row.field("src_address", record.src_address);
+  row.field("dst_address", record.dst_address);
+  row.field("flags", record.flags);
+  row.field("version", record.version);
+  row.field("instance", record.instance);
+  row.field("private_segment_size", record.private_segment_size);
+  row.field("group_segment_size", record.group_segment_size);
+  row.field("workgroup_x", record.workgroup_x);
+  row.field("workgroup_y", record.workgroup_y);
+  row.field("workgroup_z", record.workgroup_z);
+  row.field("grid_x", record.grid_x);
+  row.field("grid_y", record.grid_y);
+  row.field("grid_z", record.grid_z);
+}
+
 bool TraceSampler::publish_window(Publisher &publisher, const std::string &tag,
                                   const std::string &producer,
                                   const std::string &job_id, uint64_t pid,
@@ -368,10 +401,8 @@ bool TraceSampler::publish_window(Publisher &publisher, const std::string &tag,
     if (status != ROCPROFILER_STATUS_ERROR_FINALIZED)
       check_status(status, "rocprofiler_flush_buffer (periodic trace)");
   }
-  return wire::publish(publisher, tag, producer, job_id, pid, max_records,
-                       window_.rotate(), [](wire::Batch& batch, const auto& record, size_t i) {
-                         batch.trace(record, i);
-                       });
+  return publisher.publish_window(tag, producer, job_id, pid, max_records,
+                                  window_.rotate(), write_record);
 }
 
 } // namespace rocm_ldms

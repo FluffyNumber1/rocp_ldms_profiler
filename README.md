@@ -1,7 +1,7 @@
 # ROCprofiler to LDMS
 
 The HIP application loads `build/librocprof_ldms_tool.so`. The tool collects
-SDK records, groups them into windows, and publishes RLP1 batches as LDMS STRING
+SDK records, groups them into windows, and publishes JSON batches as LDMS STRING
 messages directly to the aggregator. Its installed `blob_msg_writer` writes
 the messages to tmpfs. No project-specific plugin or daemon runs between them.
 
@@ -11,14 +11,14 @@ HIP application + ROCprofiler SDK + tool  -->  ldmsd  -->  blob_msg_writer  --> 
               application replies        -->  ldmsd
 ```
 
-## Run the fat1 configuration
+## Run the example
 
 Build on the application host with matching ROCprofiler SDK and LDMS headers
 and libraries. The example requires HIP. Adjust the library directory for
 installations using lib64.
 
 ```bash
-export ROCM_PATH=/opt/rocm LDMS_PREFIX="$HOME/ovis/4.5.2"
+export ROCM_PATH=/opt/rocm LDMS_PREFIX="/opt/ldms"
 make -j4 tool vector-add LDMS_LIBDIR="$LDMS_PREFIX/lib"
 ```
 
@@ -31,7 +31,7 @@ make -j4 tool vector-add LDMS_LIBDIR="$LDMS_PREFIX/lib"
    for measurements alone.
 
 ```bash
-export ROCP_CONTROL_JOB=fat1-demo
+export ROCP_CONTROL_JOB=example-job
 ROCM_LDMS_CONFIG="$PWD/config/rocprofiler.conf" \
 ROCP_TOOL_LIBRARIES="$PWD/build/librocprof_ldms_tool.so" \
   ./build/vector_add --seconds 600
@@ -40,37 +40,55 @@ ROCP_TOOL_LIBRARIES="$PWD/build/librocprof_ldms_tool.so" \
 The shipped INI starts SQ_WAVES on SDK agent 0 every 100 ms plus kernel
 dispatch and memory-copy traces. The worker flushes and publishes every
 second, with at most 256 records per message. SDK ordinals are not physical
-GPU identities. The sample uses unauthenticated LDMS for the fat1 test.
+GPU identities. The sample uses unauthenticated LDMS for local testing.
 
 For live control, run this in another shell with the LDMS client environment
-on the aggregator. Check application stderr for the reply before proceeding.
+on the aggregator. Bash sends the text following <<< to the publisher on stdin.
+Wait for the application reply before each change. Rebuild the tool and use the
+new unversioned command and reply tags together. Older senders are incompatible.
 
 ```bash
-export ROCP_CONTROL_JOB=fat1-demo
-send_rocprof_command() {
-    printf '%s\n' "$*" | ldms_msg_publish -x sock -h 127.0.0.1 -p 12411 \
-        -a none -P 0600 -m "rocprof.control.v2.${ROCP_CONTROL_JOB}.command" -t string
-}
-send_rocprof_command v2 0 status
+export ROCP_CONTROL_JOB=example-job
+ldms_msg_publish -x sock -h 127.0.0.1 -p 12411 -a none -P 0600 \
+  -m "rocprof.control.${ROCP_CONTROL_JOB}.command" -t string \
+  <<< "status"
 # After collection starts, request a profile absent from the startup INI.
-send_rocprof_command v2 1 counters drain device_trace SQ_INSTS_VALU 200
+ldms_msg_publish -x sock -h 127.0.0.1 -p 12411 -a none -P 0600 \
+  -m "rocprof.control.${ROCP_CONTROL_JOB}.command" -t string \
+  <<< "counters drain device_trace SQ_INSTS_VALU 200"
 ```
 
-Follow the [ten-test fat1 guide](control/FAT1_MANUAL_TEST.md) for upload,
-build, manual control and results download. The shorter
-[runtime counter check](control/README.md#manual-fat1-extension-check)
-uses a separate run. The [control walkthrough](control/TOOL_CPP_WALKTHROUGH.md)
-explains the worker, callbacks and transitions.
+The application subscribes to rocprof.control.<job>.command and returns
+results on rocprof.control.<job>.reply. Use one sender and wait for each
+process to reply before sending another change. Each process handles commands
+in local arrival order. A delayed command can override a more recent request.
+
+| Example payload | Effect |
+| --- | --- |
+| `status` | Report the current collector state |
+| `pause drain` | Stop active collectors and publish buffered records |
+| `resume drain device_trace 0 100` | Start the initial device group at 100 ms with tracing |
+| `counters drain device_trace SQ_INSTS_VALU 200` | Prepare or reuse a counter profile, retaining tracing |
+| `select discard trace 0 100` | Keep tracing and discard pending records from stopped collectors |
+
+Use `drain` or `discard` on changes. The requested mode is the complete
+desired set (`device`, `device_trace`, `trace`, `pc` or `pc_trace`).
+The group and interval on `select` and `resume` apply only to device counting.
+Group indices are process-local. Use names when profile histories differ.
+Interval-only changes wake the sampling thread without restarting its context.
+Only services configured at launch can be enabled. Live dispatch/replay
+control is unsupported. A successful reply does not guarantee a GPU-wide
+boundary or that other processes received the same command.
 
 ## Output and migration
 
 See the [output contract and example](ldms/README.md#measurement-format).
-The measurement payload changed from JSON text to Base64-wrapped binary.
-Use [read_blob.py](ldms/read_blob.py) for new and legacy DAT files.
-Update consumers before deployment. Existing `message_type=string` INIs work.
-Remove `message_type=json` before launch. Commands and replies remain text.
-The local benchmarking modes `[tool] output_mode=encode` and `discard` suppress
-measurement delivery. Leave the default `publish` for normal use.
+Each LDMS STRING contains a JSON object with one ordered `columns` list and
+a `records` array of rows. Consumers of RLP1 or older JSON object records must
+update their parsers. Control messages and the LDMS tags are unchanged.
+The publisher always sends measurements. The former benchmark settings
+`output_mode=encode`, `output_mode=discard` and `noop=true` are rejected.
+The separate `discard` command policy still works.
 
 The SDK, callback buffers, serialization and LDMS connections live in the
 application. A crash can lose pending data. An independent writer can retain

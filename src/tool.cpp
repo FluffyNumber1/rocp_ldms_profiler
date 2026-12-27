@@ -6,14 +6,13 @@
 #include "pc.hpp"
 #include "publisher.hpp"
 #include "trace.hpp"
-#include "timing.hpp"
+#include <cstdio>
 
 #include <rocprofiler-sdk/registration.h>
 #include <rocprofiler-sdk/callback_tracing.h>
 
 #include <array>
 #include <chrono>
-#include <condition_variable>
 #include <cstdlib>
 #include <sstream>
 #include <iostream>
@@ -40,13 +39,6 @@ std::string hostname() {
 /* Coordinates the independently selectable PC, device, and trace services. */
 class RocprofilerTool {
 public:
-  // tool_init supplies this duration after initialize()+start() return. It does
-  // not include SDK work before tool_init, or the later HSA device-start callback.
-  void record_startup(double seconds, bool success) {
-    startup_s_ = seconds;
-    startup_ok_ = success;
-  }
-
   bool initialize(ToolConfig config) {
     config_ = std::move(config);
     const char* id = std::getenv("ROCP_CONTROL_JOB");
@@ -60,7 +52,7 @@ public:
         std::cerr << "live control does not yet support dispatch/replay; unset ROCP_CONTROL_JOB for this configuration\n";
         return false;
       }
-      control_prefix_ = "rocprof.control.v2." + control_id_;
+      control_prefix_ = "rocprof.control." + control_id_;
       control_interval_ = config_.device.interval_ms;
     }
     if (!config_.pc.enabled && !config_.device.enabled && !config_.dispatch.enabled &&
@@ -83,8 +75,7 @@ public:
               (flux_job && *flux_job ? flux_job : "none");
     pid_ = static_cast<uint64_t>(::getpid());
 
-    if (!publisher_.initialize(config_.ldms, config_.tool.max_message_bytes,
-                               config_.tool.output_mode))
+    if (!publisher_.initialize(config_.ldms, config_.tool.max_message_bytes))
       return false;
     if (config_.pc.enabled && !pc_.configure(config_.pc))
       return false;
@@ -140,7 +131,6 @@ public:
                 << " producer=" << producer_ << " pid=" << pid_
                 << " host=" << endpoint.host << " port=" << endpoint.port << '\n';
     }
-    timer_stopping_ = false;
     timer_thread_ = std::thread{&RocprofilerTool::timer_loop, this};
     if (config_.device.enabled) {
       const auto status = rocprofiler_start_context(runtime_context_);
@@ -160,7 +150,6 @@ public:
   void shutdown() {
     if (shutdown_complete_)
       return;
-    const auto shutdown_begin = TimingClock::now();
     {
       // Serialize against a deferred device start before tearing down buffers.
       std::lock_guard<std::mutex> lock{runtime_mutex_};
@@ -180,15 +169,8 @@ public:
                   << "ROCProfiler status " << status << '\n';
       runtime_started_ = false;
     }
-    const auto timer_join_begin = TimingClock::now();
     stop_timer();
-    const double timer_join_s = elapsed_seconds(timer_join_begin);
     control_bus_.close();
-
-    // The timer can no longer publish. Switch phase only after joining it so
-    // ongoing timer work stays in the "running" counters, without a data race.
-    publisher_.begin_shutdown_timing();
-    const auto collectors_begin = TimingClock::now();
 
     if (config_.dispatch.enabled)
       dispatch_.shutdown();
@@ -199,41 +181,17 @@ public:
       pc_.shutdown();
     if (config_.trace.enabled)
       trace_.shutdown();
-    const double collectors_shutdown_s = elapsed_seconds(collectors_begin);
 
-    // This inclusive duration contains the final encoding and publishing work.
-    const auto final_windows_begin = TimingClock::now();
     const bool published = publish_windows(true);
-    const double final_windows_s = elapsed_seconds(final_windows_begin);
-    const auto finish_begin = TimingClock::now();
-    const bool transport_enabled = config_.tool.output_mode == ToolConfig::OutputMode::Publish;
     const bool delivered = publisher_.finish();
-    const double publisher_finish_s = elapsed_seconds(finish_begin);
-    const double shutdown_s = elapsed_seconds(shutdown_begin);
     shutdown_complete_ = true;
     if (!published || !delivered)
       std::cerr << "rocprof_ldms: shutdown completed with unconfirmed delivery; "
                    "profiling output may be incomplete\n";
 
-    // These elapsed times are nested, not quantities to add together. In
-    // particular final_windows includes encoding/send and finish includes ACK
-    // waiting plus transport close. Summaries go to the captured stderr stream.
-    std::fprintf(stderr,
-        "TIMING tool.startup_s=%.9f\nTIMING tool.startup_ok=%d\n"
-        "TIMING tool.shutdown_s=%.9f\nTIMING tool.timer_join_s=%.9f\n"
-        "TIMING tool.collectors_shutdown_s=%.9f\nTIMING tool.final_windows_s=%.9f\n"
-        "TIMING tool.publisher_finish_s=%.9f\nTIMING tool.final_publish_ok=%d\n"
-        "TIMING tool.transport_enabled=%d\nTIMING tool.transport_receipts_ok=%d\n",
-        startup_s_, startup_ok_ ? 1 : 0, shutdown_s, timer_join_s,
-        collectors_shutdown_s, final_windows_s, publisher_finish_s,
-        published ? 1 : 0, transport_enabled ? 1 : 0,
-        transport_enabled ? (delivered ? 1 : 0) : -1);
-    if (device_start_attempted_)
-      std::fprintf(stderr,
-          "TIMING tool.deferred_device_start_s=%.9f\n"
-          "TIMING tool.deferred_device_start_ok=%d\n",
-          deferred_device_start_s_, deferred_device_start_ok_ ? 1 : 0);
-    publisher_.report_timings();
+    std::fprintf(stderr, "TIMING tool.final_publish_ok=%d\n"
+                         "TIMING tool.transport_receipts_ok=%d\n",
+                 published ? 1 : 0, delivered ? 1 : 0);
   }
 
 private:
@@ -248,9 +206,7 @@ private:
     if (self->shutting_down_ || self->device_start_attempted_)
       return;
     self->device_start_attempted_ = true;
-    const auto device_start_begin = TimingClock::now();
     const bool started = self->device_.start();
-    self->deferred_device_start_s_ = elapsed_seconds(device_start_begin);
     self->deferred_device_start_ok_ = started;
     self->device_active_ = started;
     if (started)
@@ -301,32 +257,16 @@ private:
   // race a periodic flush. LDMS callbacks only enqueue requests.
   void timer_loop() {
     const auto interval = std::chrono::milliseconds{config_.tool.window_ms};
-    auto next_publication = std::chrono::steady_clock::now() + interval;
-    std::unique_lock<std::mutex> timer_lock{timer_mutex_};
-
-    while (!timer_stopping_) {
-      timer_cv_.wait_for(timer_lock, std::chrono::milliseconds(100),
-                         [this] { return timer_stopping_; });
-      if (timer_stopping_) {
-        break;
+    auto deadline = std::chrono::steady_clock::now() + interval;
+    std::string message;
+    while (control_bus_.wait_until(deadline, message)) {
+      std::lock_guard<std::mutex> lock{runtime_mutex_};
+      if (shutting_down_) break;
+      if (!message.empty()) handle_control(message);
+      if (std::chrono::steady_clock::now() >= deadline) {
+        publish_windows();
+        deadline = std::chrono::steady_clock::now() + interval;
       }
-
-      timer_lock.unlock();
-      {
-        // Also serialize with one-time device startup after HSA initialization.
-        std::lock_guard<std::mutex> lifecycle_lock{runtime_mutex_};
-        if (!shutting_down_) {
-          std::string message;
-          if (control_bus_.receive(message, std::chrono::milliseconds(0))) {
-            handle_control(message);
-          }
-          if (std::chrono::steady_clock::now() >= next_publication) {
-            publish_windows();
-            next_publication = std::chrono::steady_clock::now() + interval;
-          }
-        }
-      }
-      timer_lock.lock();
     }
   }
 
@@ -344,10 +284,8 @@ private:
     }
 
     std::ostringstream reply;
-    reply << "v2 " << request.sequence << ' ' << code
+    reply << code << " operation=" << request.operation
           << " job=" << control_id_ << " producer=" << producer_ << " pid=" << pid_
-          << " last_sequence=" << control_sequence_
-          << " revision=" << control_revision_
           << " state=" << state
           << " device=" << device_active_
           << " pc=" << pc_active_
@@ -421,14 +359,9 @@ private:
     // A pause requests no active collectors. Select/resume chooses a prepared
     // combination; it does not configure new SDK services on the fly.
     const bool new_counters = request.operation == "counters";
-    const bool selecting = request.operation == "select" ||
-                           request.operation == "resume" || new_counters;
-    const bool want_device = selecting &&
-        (request.mode == "device" || request.mode == "device_trace");
-    const bool want_pc = selecting &&
-        (request.mode == "pc" || request.mode == "pc_trace");
-    const bool want_trace = selecting &&
-        (request.mode == "trace" || request.mode == "device_trace" ||
+    const bool want_device = (request.mode == "device" || request.mode == "device_trace");
+    const bool want_pc = (request.mode == "pc" || request.mode == "pc_trace");
+    const bool want_trace = (request.mode == "trace" || request.mode == "device_trace" ||
          request.mode == "pc_trace");
 
     if ((want_device && (!config_.device.enabled ||
@@ -451,10 +384,16 @@ private:
     // requires restarting the device service. Its timer can change in place.
     const bool switch_profile = device_active_ && want_device &&
                                 selected_group != control_group_;
-    const Collectors stopping{device_active_ && (!want_device || switch_profile),
-                             pc_active_ && !want_pc, trace_active_ && !want_trace};
-    const Collectors starting{want_device && (!device_active_ || switch_profile),
-                             want_pc && !pc_active_, want_trace && !trace_active_};
+    Collectors stopping{};
+    stopping.device = device_active_ && (!want_device || switch_profile);
+    stopping.pc = pc_active_ && !want_pc;
+    stopping.trace = trace_active_ && !want_trace;
+
+    Collectors starting{};
+    starting.device = want_device && (!device_active_ || switch_profile);
+    starting.pc = want_pc && !pc_active_;
+    starting.trace = want_trace && !trace_active_;
+
     const bool retime = want_device && !starting.device &&
                         request.interval_ms != control_interval_;
     if (!stopping.any() && !starting.any() && !retime)
@@ -478,7 +417,6 @@ private:
       succeeded = publish_selected(stopping) && succeeded;
     }
 
-    ++control_revision_;
     if (!succeeded) {
       control_fault_ = true;
       return control_reply(request, "FAILED", "stop_or_drain_failed", dropped);
@@ -527,25 +465,10 @@ private:
   void handle_control(const std::string& message) {
     try {
       const auto request = ControlRequest::parse(message);
-      std::string reply;
-      if (request.operation == "status") {
-        reply = control_reply(request, "OK", "sdk_boundary_not_gpu_barrier");
-      } else {
-        // One job-wide command number, independent of each process's revision.
-        // Retry the same command safely; reject delayed or conflicting commands.
-        if (request.sequence < control_sequence_) {
-          reply = control_reply(request, "REJECTED", "stale_sequence");
-        } else if (request.sequence == control_sequence_) {
-          reply = request.wire() == control_last_command_
-              ? control_last_reply_
-              : control_reply(request, "REJECTED", "sequence_reused");
-        } else {
-          control_sequence_ = request.sequence;
-          reply = transition(request);
-          control_last_command_ = request.wire();
-          control_last_reply_ = reply;
-        }
-      }
+      const auto reply = request.operation == "status"
+          ? control_reply(request, "OK", "sdk_boundary_not_gpu_barrier")
+          : transition(request);
+
       std::clog << "CONTROL " << reply << '\n';
       if (!control_bus_.send(control_prefix_ + ".reply", reply)) {
         std::cerr << "control result delivery failed; request outcome must be reconciled\n";
@@ -556,11 +479,7 @@ private:
   }
 
   void stop_timer() {
-    {
-      std::lock_guard<std::mutex> lock{timer_mutex_};
-      timer_stopping_ = true;
-    }
-    timer_cv_.notify_all();
+    control_bus_.stop_waiting();
     if (timer_thread_.joinable())
       timer_thread_.join();
   }
@@ -568,15 +487,12 @@ private:
   ControlBus control_bus_;
   std::string control_id_;
   std::string control_prefix_;
-  uint64_t control_revision_ = 0;
   uint64_t control_group_ = 0;
   uint64_t control_interval_ = 100;
   bool device_active_ = false;
   bool pc_active_ = false;
   bool trace_active_ = false;
   bool control_fault_ = false;
-  uint64_t control_sequence_ = 0;
-  std::string control_last_command_, control_last_reply_;
   ToolConfig config_{};
   Publisher publisher_{};
   PcSampler pc_{};
@@ -589,9 +505,6 @@ private:
   bool device_start_attempted_ = false;
   bool shutting_down_ = false;
   bool shutdown_complete_ = false;
-  bool startup_ok_ = false;
-  double startup_s_ = 0;
-  double deferred_device_start_s_ = 0;
   bool deferred_device_start_ok_ = false;
 
   std::string producer_{};
@@ -599,15 +512,11 @@ private:
   uint64_t pid_ = 0;
 
   std::thread timer_thread_{};
-  std::mutex timer_mutex_{};
-  std::condition_variable timer_cv_{};
-  bool timer_stopping_ = false;
 };
 
 std::unique_ptr<RocprofilerTool> g_tool;
 
 int tool_init(rocprofiler_client_finalize_t, void *) {
-  const auto startup_begin = TimingClock::now();
   const char *path = std::getenv("ROCM_LDMS_CONFIG");
   if (!path || !*path) {
     std::cerr << "rocprof_ldms: ROCM_LDMS_CONFIG is not set\n";
@@ -621,19 +530,8 @@ int tool_init(rocprofiler_client_finalize_t, void *) {
     std::cerr << "rocprof_ldms: " << error.what() << '\n';
     return -1;
   }
-  if (config.tool.noop) {
-    if (config.pc.enabled || config.device.enabled || config.dispatch.enabled ||
-        config.trace.enabled) {
-      std::cerr << "rocprof_ldms: tool.noop requires all collectors to be disabled\n";
-      return -1;
-    }
-    // Accept SDK registration without constructing collectors or an LDMS publisher.
-    return 0;
-  }
-
   g_tool = std::make_unique<RocprofilerTool>();
   const bool started = g_tool->initialize(std::move(config)) && g_tool->start();
-  g_tool->record_startup(elapsed_seconds(startup_begin), started);
   if (!started) {
     g_tool->shutdown();
     g_tool.reset();

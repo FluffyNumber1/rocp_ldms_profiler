@@ -1,7 +1,7 @@
 #pragma once
 
 #include "config.hpp"
-#include "timing.hpp"
+#include "window.hpp"
 
 extern "C"{
     #include <ldms/ldms.h>
@@ -9,83 +9,130 @@ extern "C"{
 
 #include <string>
 #include <chrono>
-#include <array>
+#include <algorithm>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <sstream>
 #include <cstddef>
 #include <cstdint>
 
-/*
- * Shared LDMS Message Service publisher.
- *
- * Owns one LDMS transport connection. Collection services provide a
- * message tag and encoded payload for LDMS.
- */
+namespace rocm_ldms {
 
+std::string json_string(const std::string& text);
 
-namespace rocm_ldms{
-    inline constexpr const char* kPcMessageTag = "rocm_pc_raw";
-    inline constexpr const char* kDeviceMessageTag = "rocm_device_raw";
-    inline constexpr const char* kTraceMessageTag = "rocm_trace_raw";
-   class Publisher
-    {
-    public:
-        Publisher() = default;
-        ~Publisher();
-        Publisher(const Publisher&) = delete;
-        Publisher& operator=(const Publisher&) = delete;
+// The collector lists its fields once. Visit the first record for column
+// names, then visit each record for values in exactly the same order.
+class JsonRow {
+public:
+    enum class Part { Columns, Values };
 
-        bool initialize(const ToolConfig::Ldms& config,
-                        size_t max_message_bytes, ToolConfig::OutputMode output_mode);
+    JsonRow(std::ostream& out, Part part) : out_(out), part_(part) {}
 
-        bool publish(const std::string& tag, const std::string& payload);
-        // Discard a rotated window before building any messages.
-        bool discard_records(const std::string& tag, size_t records);
+    template<class T>
+    void field(const char* name, const T& value) {
+        if (!first_) out_ << ',';
+        first_ = false;
+        if (part_ == Part::Columns) {
+            out_ << '"' << name << '"';  // Fixed field names from the collector.
+        } else {
+            write(value);
+        }
+    }
 
-        // Encoding ends after the complete string is materialized, before send.
-        void record_encoding(const std::string& tag, double seconds, size_t records);
-        // Switch phases only after the periodic publication thread is joined.
-        void begin_shutdown_timing() { timing_phase_ = 1; }
-        // Call once after final publication/finish; no per-message logging.
-        void report_timings() const;
+private:
+    // Preserve full-width IDs and timestamps in clients using JS numbers.
+    void write(uint64_t value) { out_ << '"' << value << '"'; }
+    void write(int64_t value) { out_ << value; }
+    void write(double value) { out_ << value; }
+    void write(const std::string& value) { out_ << json_string(value); }
 
-        // Call after the last publication. Wait for peer quota returns before
-        // closing. Transport receipts do not guarantee storage by the writer.
-        // Public calls are serialized by the tool's timer/shutdown ordering.
-        bool finish(std::chrono::milliseconds timeout = std::chrono::minutes{5});
+    std::ostream& out_;
+    Part part_;
+    bool first_ = true;
+};
 
-    private:
-        struct Connection;
-        static void transport_event(ldms_t, ldms_xprt_event_t, void*);
-        bool connect();
-        bool close(std::chrono::milliseconds timeout = std::chrono::minutes{5});
+inline constexpr const char* kPcMessageTag = "rocm_pc_raw";
+inline constexpr const char* kDeviceMessageTag = "rocm_device_raw";
+inline constexpr const char* kTraceMessageTag = "rocm_trace_raw";
+class Publisher {
+public:
+    Publisher() = default;
+    ~Publisher();
+    Publisher(const Publisher&) = delete;
+    Publisher& operator=(const Publisher&) = delete;
 
-        struct MessageTimings {
-            TimingTotal encoding, publish_call;
-            uint64_t encoded_records = 0;
-            uint64_t discarded_records = 0;
-            uint64_t attempted = 0, accepted = 0, failed = 0;
-            uint64_t attempted_bytes = 0, accepted_bytes = 0, failed_bytes = 0;
-        };
-        struct ConnectionTimings {
-            TimingTotal connect, receipt_wait, transport_close, finish;
-        };
-        MessageTimings& message_timings(const std::string& tag);
-        // PC/device/trace/other, each split into running and shutdown phases.
-        std::array<std::array<MessageTimings, 2>, 4> message_timings_{};
-        std::array<ConnectionTimings, 2> connection_timings_{};
-        size_t timing_phase_ = 0;
+    bool initialize(const ToolConfig::Ldms& config,
+                    size_t max_message_bytes);
 
-        ldms_t transport_ = nullptr;
-        Connection* connection_ = nullptr; // Owned by the LDMS transport context.
-        bool finished_ = false;
-        bool finish_ok_ = true;
-        bool publish_failed_ = false;
+    bool publish(const std::string& tag, const std::string& payload);
 
-        std::string xprt_{};
-        std::string host_{};
-        std::string port_{};
-        std::string auth_{};
-        ToolConfig::OutputMode output_mode_ = ToolConfig::OutputMode::Publish;
-        size_t max_message_bytes_ = 900 * 1024;
-        const uint32_t kMessagePermissions = 0444; //Means the owner, group, and others can all read the published messgae. Permission bits to decide policy.
-    };
+    // One JSON object per LDMS message. Each collector supplies its row fields.
+    template<class Record>
+    bool publish_window(const std::string& tag, const std::string& producer,
+                        const std::string& job, uint64_t pid, size_t limit,
+                        const WindowSnapshot<Record>& window,
+                        void (*write_record)(JsonRow&, const Record&)) {
+        const size_t count = window.records.size();
+        if (!count) return true;
+        if (!limit) return false;
+        const size_t chunks = 1 + (count - 1) / limit;
+        std::ostringstream names;
+        JsonRow columns(names, JsonRow::Part::Columns);
+        write_record(columns, window.records.front());
+        const std::string column_names = names.str();
+
+        for (size_t chunk = 0; chunk < chunks; ++chunk) {
+            std::ostringstream out;
+            out.imbue(std::locale::classic());
+            out << std::setprecision(std::numeric_limits<double>::max_digits10)
+                << "{\"schema\":" << json_string(tag + "_window")
+                << ",\"producer\":" << json_string(producer)
+                << ",\"job_id\":" << json_string(job)
+                << ",\"pid\":" << pid
+                << ",\"window_start_ns\":" << window.start_ns
+                << ",\"window_end_ns\":" << window.end_ns
+                << ",\"window_sequence\":" << window.sequence
+                << ",\"chunk_index\":" << chunk
+                << ",\"chunk_count\":" << chunks
+                << ",\"records_max_len\":" << limit
+                << ",\"columns\":[" << column_names << ']'
+                << ",\"records\":[";
+
+            const size_t begin = chunk * limit;
+            const size_t end = begin + std::min(limit, count - begin);
+            for (size_t i = begin; i < end; ++i) {
+                if (i != begin) out << ',';
+                out << '[';
+                JsonRow row(out, JsonRow::Part::Values);
+                write_record(row, window.records[i]);
+                out << ']';
+            }
+            out << "]}";
+            if (!publish(tag, out.str())) return false;
+        }
+        return true;
+    }
+
+    bool finish(std::chrono::milliseconds timeout = std::chrono::minutes{5});
+
+private:
+    struct Connection;
+    static void transport_event(ldms_t, ldms_xprt_event_t, void*);
+    bool connect();
+    bool close(std::chrono::milliseconds timeout = std::chrono::minutes{5});
+
+    ldms_t transport_ = nullptr;
+    Connection* connection_ = nullptr; // Owned by the LDMS transport context.
+    bool finished_ = false;
+    bool finish_ok_ = true;
+    bool publish_failed_ = false;
+
+    std::string xprt_{};
+    std::string host_{};
+    std::string port_{};
+    std::string auth_{};
+    size_t max_message_bytes_ = 900 * 1024;
+    const uint32_t kMessagePermissions = 0444;
+};
 }//namespace rocm_ldms
